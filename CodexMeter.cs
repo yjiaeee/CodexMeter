@@ -145,6 +145,11 @@ class Meter
     readonly byte[] buffer = new byte[131072];
     const int ActiveLimit=1800; // 长时间无更新的异常退出会话不再显示为运行中。
     const int RateSeconds=600; // 近期消耗的平滑窗口，单位为秒。
+    const int TrendSeconds=1800; // 可用时长预测的长期窗口，单位为秒。
+    const double NewWeight=.2; // 每分钟新样本在指数平滑中的权重。
+    public const double LowBalance=10; // 低于该剩余百分比时只参考运行中对话。
+    long forecastMinute=-1;
+    public double ForecastRate { get; private set; }
     const int ResetTolerance=120; // 同一额度周期的重置时间可能相差数秒。
     readonly List<QuotaCycle> cycles=new List<QuotaCycle>();
     long checkedAt;
@@ -215,7 +220,7 @@ class Meter
         cycle.Weight+=charge.Weight;
         usage.Weight+=charge.Weight;
         usage.Tokens+=charge.Tokens;
-        if (charge.At>now-RateSeconds) usage.Recent.Add(charge);
+        if (charge.At>now-TrendSeconds) usage.Recent.Add(charge);
     }
 
     // 只解析顶层用量、模型设置及生命周期事件，跳过正文和工具输出。
@@ -328,8 +333,13 @@ class Meter
         }
         if (chats.Count!=0) checkedAt=now;
         if (restart) return Read(now);
-        current=cycles.OrderByDescending(q=>q.Stamp).FirstOrDefault();
-        if (current!=null && current.End<=now) current=null;
+        var latest=cycles.OrderByDescending(q=>q.Stamp).FirstOrDefault();
+        if (latest!=null && latest.End<=now) latest=null;
+        if (latest!=current) {
+            current=latest;
+            forecastMinute=-1;
+            ForecastRate=0;
+        }
         if (current==null) return new List<Row>();
 
         // 个别用量事件没有额度快照，按发生时间匹配已知周期。
@@ -342,6 +352,8 @@ class Meter
                 if (cycle!=null || charge.At<now-Week) chat.Unassigned.RemoveAt(i);
             }
         }
+        double trend=0;
+        bool sampleTrend=now/60!=forecastMinute && 100-Used>=LowBalance;
         var grouped=new Dictionary<string,Row>();
         foreach (var pair in chats) {
             var c=pair.Value;
@@ -363,11 +375,14 @@ class Meter
                 if (entry.Key!=current) continue;
                 item.Cost+=usage.Weight;
                 item.Tokens+=usage.Tokens;
-                usage.Recent.RemoveAll(s=>s.At<=now-RateSeconds);
-                // 三角核在平滑窗口内积分为 1，输出周额度百分点/小时。
+                usage.Recent.RemoveAll(s=>s.At<=now-TrendSeconds);
+                // 两个三角核分别归一化，单位为周额度百分点/小时。
                 foreach (var sample in usage.Recent) {
                     double age=Math.Max(0,now-sample.At);
-                    item.PerHour+=current.Share(sample.Weight)*(1-age/RateSeconds)*7200/RateSeconds;
+                    if (age>=RateSeconds && !sampleTrend) continue;
+                    double share=current.Share(sample.Weight);
+                    if (age<RateSeconds) item.PerHour+=share*(1-age/RateSeconds)*7200/RateSeconds;
+                    if (sampleTrend) trend+=share*(1-age/TrendSeconds)*7200/TrendSeconds;
                 }
             }
             item.Time=Math.Max(item.Time,c.LastActivity);
@@ -377,7 +392,27 @@ class Meter
             r.ThisWeek=current.Share(r.Cost);
             r.Measure(Reset-Week,now);
         }
+        UpdateForecast(result,trend,now/60);
         return result;
+    }
+
+    void UpdateForecast(List<Row> rows,double trend,long minute)
+    {
+        if (!rows.Any(r=>r.Active) || 100-Used<LowBalance) {
+            forecastMinute=-1;
+            ForecastRate=rows.Where(r=>r.Active).Sum(r=>r.PerHour);
+            return;
+        }
+        if (minute==forecastMinute) return;
+        double sample=(rows.Sum(r=>r.PerHour)+trend)/2;
+        if (sample<=0) {
+            ForecastRate=0;
+            forecastMinute=-1;
+            return;
+        }
+        ForecastRate=forecastMinute>=0 && minute==forecastMinute+1
+            ? (1-NewWeight)*ForecastRate+NewWeight*sample : sample;
+        forecastMinute=minute;
     }
 }
 
@@ -688,7 +723,7 @@ class FloatingWindow : Form
     readonly Timer feedback=new Timer { Interval=15 };
     Glide glow, rowTop, rowLight, tab, scroll;
     bool byTime,switching,capturing,restoring,exiting;
-    double used,peakRate,peakLifetime,activeRate;
+    double used,peakRate,peakLifetime,activeRate,forecastRate;
     string activeRateText="—";
     long reset;
     string note="正在读取本周用量…";
@@ -853,12 +888,12 @@ class FloatingWindow : Form
     double Remaining { get { return Math.Max(0,Math.Min(100,100-used)); } }
     string Estimate()
     {
-        if (!HasQuota) return "—";
+        if (!HasQuota || !rows.Any(r=>r.Active)) return "—";
         if (Remaining==0) return "0m";
-        if (activeRate<=0) return "—";
-        double minutes=Remaining*60/activeRate;
+        if (forecastRate<=0) return "—";
+        double minutes=Remaining*60/forecastRate;
+        if (minutes*60>=reset-(DateTime.UtcNow-Meter.Epoch).TotalSeconds) return "至重置";
         if (minutes<1) return "<1m";
-        if (minutes>=1440000) return ">999d";
         int n=(int)Math.Round(minutes);
         if (n<60) return n+"m";
         if (n<1440) return n/60+"h"+(n%60==0?"":" "+n%60+"m");
@@ -868,13 +903,14 @@ class FloatingWindow : Form
     string EstimateHint()
     {
         if (Remaining==0) return "本周额度已用尽";
-        if (activeRate<=0) return "当前合计均速为零，暂无法估算";
-        return "可用 "+Estimate()+EstimateNote();
+        if (!rows.Any(r=>r.Active)) return "暂无运行中的对话";
+        if (forecastRate<=0) return "暂无可用的消耗记录";
+        string time=Estimate();
+        return (time=="至重置"?"可用":"可用 ")+time+EstimateNote();
     }
     string EstimateNote()
     {
-        bool earlier=Remaining*3600/activeRate>reset-(DateTime.UtcNow-Meter.Epoch).TotalSeconds;
-        return earlier?"（额度将先重置）":"（按当前合计均速估算）";
+        return Remaining<Meter.LowBalance?"（按当前合计均速估算）":"（按近期消耗趋势估算）";
     }
     void UpdateTray(bool prepareBall=false)
     {
@@ -928,7 +964,7 @@ class FloatingWindow : Form
         using(var right=new StringFormat { Alignment=StringAlignment.Far, FormatFlags=StringFormatFlags.NoWrap }) {
             if (!HasQuota) { g.DrawString(note,body,grey,P(25),P(24)); return; }
             g.DrawString(String.Format("本周剩余 {0:0.#}%    已用 {1:0.#}%",Remaining,used),heading,dark,P(25),P(21));
-            if (Remaining>0 && activeRate>0) {
+            if (Remaining>0 && forecastRate>0) {
                 string time=Estimate();
                 g.DrawString("可用",body,dark,P(25),P(49));
                 g.DrawString(time,durationFont,dark,P(58),P(49));
@@ -1102,7 +1138,7 @@ class FloatingWindow : Form
             if (IsDisposed) return;
             if (switching || dragging!=0) { timer.Start(); return; }
             var next=meter.Reset==0 ? "等待 Codex 更新周额度" : data.Count==0 ? "本周暂无对话" : "";
-            bool changed=note!=next || used!=meter.Used || reset!=meter.Reset || data.Count!=rows.Count;
+            bool changed=note!=next || used!=meter.Used || reset!=meter.Reset || forecastRate!=meter.ForecastRate || data.Count!=rows.Count;
             if (!changed) {
                 for (int i=0;i<data.Count;i++) {
                     var a=data[i]; var b=previous[i];
@@ -1112,7 +1148,7 @@ class FloatingWindow : Form
                 }
             }
             if (changed) {
-                note=next; used=meter.Used; reset=meter.Reset;
+                note=next; used=meter.Used; reset=meter.Reset; forecastRate=meter.ForecastRate;
                 previous=rows=data; SortRows();
             }
         } catch (Exception) {
