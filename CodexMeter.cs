@@ -113,24 +113,52 @@ struct Period
 
 class Row
 {
+    const int BlockSeconds=600; // 每段累计的实际运行秒数。
+    struct Sample { public double At, Percent; }
+    List<Sample> history=new List<Sample>();
+
     public string Name;
     public bool Active;
     public double Cost, Time, Percent, ThisWeek, Seconds, TotalSeconds, PerHour;
+    public double HistoryPercent, HistorySeconds;
     public double LifetimeRate { get { return TotalSeconds>0 ? Percent*3600/TotalSeconds : 0; } }
     public long Tokens;
     public readonly List<Period> Runs=new List<Period>();
 
-    // 主对话与子代理的重叠时段只计一次，同时统计累计和本周的运行时长。
-    public void Measure(double weekStart, double now)
+    public void AddSample(double at,double percent)
     {
-        double through=0;
+        HistoryPercent+=percent;
+        if (percent>0) history.Add(new Sample { At=at, Percent=percent });
+    }
+
+    // 主对话与子代理的重叠时段只计一次。
+    public void Measure(double weekStart, double historyStart, double now, List<double> blocks)
+    {
+        history.Sort((a,b)=>a.At.CompareTo(b.At));
+        int i=0;
+        double through=0,block=0,next=BlockSeconds;
         foreach (var run in Runs.OrderBy(r=>r.Start)) {
             double start=Math.Max(through,run.Start), end=Math.Min(run.End,now);
             if (end<=start) continue;
             TotalSeconds+=end-start;
             Seconds+=Math.Max(0,end-Math.Max(weekStart,start));
             through=end;
+            start=Math.Max(historyStart,start);
+            if (start>=end) continue;
+            // 按实际运行时间分段。空闲间隔不推进时钟，尾段和未匹配的消耗保留原值。
+            while (i<history.Count && history[i].At<start) i++;
+            double elapsed=HistorySeconds;
+            HistorySeconds+=end-start;
+            while (next<=HistorySeconds) {
+                double boundary=start+(next-elapsed);
+                while (i<history.Count && history[i].At<=boundary) block+=history[i++].Percent;
+                if (block>0) blocks.Add(block);
+                block=0;
+                next+=BlockSeconds;
+            }
+            while (i<history.Count && history[i].At<=end) block+=history[i++].Percent;
         }
+        history=null;
         Runs.Clear();
     }
 }
@@ -145,6 +173,7 @@ class Meter
     readonly byte[] buffer = new byte[131072];
     const int ActiveLimit=1800; // 长时间无更新的异常退出会话不再显示为运行中。
     const int RateSeconds=600; // 近期消耗的平滑窗口，单位为秒。
+    const int SingleWindow=5*86400; // 单对话均速的滚动窗口，单位为秒。
     const int TrendSeconds=1800; // 可用时长预测的长期窗口，单位为秒。
     const double NewWeight=.2; // 每分钟新样本在指数平滑中的权重。
     public const double LowBalance=10; // 低于该剩余百分比时只参考运行中对话。
@@ -221,7 +250,7 @@ class Meter
         cycle.Weight+=charge.Weight;
         usage.Weight+=charge.Weight;
         usage.Tokens+=charge.Tokens;
-        if (charge.At>now-TrendSeconds) usage.Recent.Add(charge);
+        if (charge.At>now-SingleWindow) usage.Recent.Add(charge);
     }
 
     // 只解析顶层用量、模型设置及生命周期事件，跳过正文和工具输出。
@@ -354,6 +383,7 @@ class Meter
             }
         }
         double trend=0;
+        long historyStart=now-SingleWindow;
         bool sampleTrend=now/60!=forecastMinute && 100-Used>=LowBalance;
         var grouped=new Dictionary<string,Row>();
         foreach (var pair in chats) {
@@ -373,12 +403,16 @@ class Meter
             foreach (var entry in c.Usage) {
                 var usage=entry.Value;
                 item.Percent+=entry.Key.Share(usage.Weight);
-                if (entry.Key!=current) continue;
-                item.Cost+=usage.Weight;
-                item.Tokens+=usage.Tokens;
-                usage.Recent.RemoveAll(s=>s.At<=now-TrendSeconds);
-                // 两个三角核分别归一化，单位为周额度百分点/小时。
+                if (entry.Key==current) {
+                    item.Cost+=usage.Weight;
+                    item.Tokens+=usage.Tokens;
+                }
+                if (usage.Recent.Count==0) continue;
+                usage.Recent.RemoveAll(s=>s.At<=historyStart);
                 foreach (var sample in usage.Recent) {
+                    if (sample.At<=now) item.AddSample(sample.At,entry.Key.Share(sample.Weight));
+                    if (entry.Key!=current || sample.At<=now-TrendSeconds) continue;
+                    // 两个三角核分别归一化，单位为周额度百分点/小时。
                     double age=Math.Max(0,now-sample.At);
                     if (age>=RateSeconds && !sampleTrend) continue;
                     double share=current.Share(sample.Weight);
@@ -390,20 +424,32 @@ class Meter
         }
         var result=new List<Row>();
         double percent=0,seconds=0;
+        var blocks=new List<double>();
         foreach (var r in grouped.Values) {
-            r.Measure(Reset-Week,now);
-            // 各主对话分别累计运行时长，历史样本不限于本周列表。
-            if (r.Percent>0 && r.TotalSeconds>0) {
-                percent+=r.Percent;
-                seconds+=r.TotalSeconds;
+            r.Measure(Reset-Week,historyStart,now,blocks);
+            if (r.HistoryPercent>0 && r.HistorySeconds>0) {
+                percent+=r.HistoryPercent;
+                seconds+=r.HistorySeconds;
             }
             if (r.Tokens==0 && !r.Active) continue;
             r.ThisWeek=current.Share(r.Cost);
             result.Add(r);
         }
-        SingleRate=seconds>0 ? percent*3600/seconds : 0;
+        SingleRate=seconds>0 ? AdjustedUsage(percent,blocks)*3600/seconds : 0;
         UpdateForecast(result,trend,now/60);
         return result;
+    }
+
+    static double AdjustedUsage(double percent,List<double> blocks)
+    {
+        const double MaxExtension=1.10; // 相比原均速，预测时长最多增加 10%。
+        int tail=blocks.Count/20; // 仅缩尾最高的 5%，不足 20 段时不处理。
+        if (tail==0) return percent;
+        blocks.Sort();
+        int limit=blocks.Count-tail-1;
+        double excess=0;
+        for (int i=limit+1;i<blocks.Count;i++) excess+=blocks[i]-blocks[limit];
+        return Math.Max(percent-excess,percent/MaxExtension);
     }
 
     void UpdateForecast(List<Row> rows,double trend,long minute)
@@ -784,7 +830,7 @@ class FloatingWindow : Form
         var settings=new ToolStripMenuItem("设置");
         menu.Items.Add(settings);
         realtime=Option("实时预计","RealtimeEstimate",false);
-        realtime.ToolTipText="默认按单对话历史均速估算，开启后按当前消耗趋势估算";
+        realtime.ToolTipText="默认按近 5 天单对话均速估算，开启后按当前消耗趋势估算";
         realtime.Click+=delegate {
             Invalidate();
             if (tray.Visible || ball.Visible) UpdateTray();
@@ -922,13 +968,13 @@ class FloatingWindow : Form
     {
         if (Remaining==0) return "本周额度已用尽";
         if (realtime.Checked && !rows.Any(r=>r.Active)) return "暂无运行中的对话";
-        if (EstimateRate<=0) return realtime.Checked?"暂无可用的消耗记录":"暂无单对话历史用量";
+        if (EstimateRate<=0) return realtime.Checked?"暂无可用的消耗记录":"近 5 天暂无有效用量";
         string time=Estimate();
         return (time=="至重置"?"可用":"可用 ")+time+EstimateNote();
     }
     string EstimateNote()
     {
-        if (!realtime.Checked) return "（按单对话历史均速估算）";
+        if (!realtime.Checked) return "（近 5 天单对话均速）";
         return Remaining<Meter.LowBalance?"（按当前合计均速估算）":"（按趋势估算）";
     }
     void UpdateTray(bool prepareBall=false)
