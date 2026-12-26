@@ -1603,7 +1603,7 @@ class FloatingWindow : Form
             return;
         }
         int extra=BothEstimates?24:0;
-        g.DrawString(Forecast,body,grey,P(34),P(49+extra/2));
+        g.DrawString(Forecast,body,grey,P(25),P(49+extra/2));
         Fill(g,edge,95,54,1,10+extra,.5f);
         int y=49;
         using(var blue=new SolidBrush(accent)) {
