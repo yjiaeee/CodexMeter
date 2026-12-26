@@ -501,6 +501,9 @@ struct Glide
 
 class LayerWindow : Form
 {
+    [DllImport("user32.dll",EntryPoint="LoadCursorW")] static extern IntPtr LoadCursor(IntPtr instance,IntPtr name);
+    public static readonly Cursor LinkCursor=new Cursor(LoadCursor(IntPtr.Zero,(IntPtr)32649)); // IDC_HAND，跟随系统指针方案。
+
     [StructLayout(LayoutKind.Sequential)]
     struct Blend { public byte op,flags,opacity,alpha; }
     [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd,IntPtr dst,ref Point pos,ref Size size,
@@ -572,7 +575,7 @@ sealed class UsageBall : LayerWindow
     public UsageBall(float dpi,Action expand) : base(new Size((int)Math.Round(52*dpi),(int)Math.Round(52*dpi)))
     {
         scale=dpi; open=expand;
-        Cursor=Cursors.Hand;
+        Cursor=LayerWindow.LinkCursor;
         face=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
         disk.AddEllipse(4,4,44,44);
         wave[25]=new PointF(48,48); wave[26]=new PointF(4,48);
@@ -1128,7 +1131,8 @@ class FloatingWindow : Form
     void ToBall() { SwitchView(true); }
     void RestorePanel() { SwitchView(false); }
 
-    void SwitchView(bool compact)
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    async void SwitchView(bool compact)
     {
         if (switching) return;
         bool animate=compact ? Visible && WindowState==FormWindowState.Normal : ball.Visible;
@@ -1152,32 +1156,33 @@ class FloatingWindow : Form
         HideDetails();
         if (compact) UpdateTray(true);
         var bounds=Rectangle.Union(Bounds,ball.Bounds);
-        var panel=new Bitmap(Width,Height,PixelFormat.Format24bppRgb);
-        var overlay=new LayerWindow(bounds.Size) { Location=bounds.Location };
-        var frames=new Timer { Interval=15 };
-        overlay.FormClosed+=delegate {
-            frames.Dispose(); panel.Dispose(); switching=false;
-        };
-        capturing=true;
-        DrawToBitmap(panel,ClientRectangle);
-        capturing=false;
-        DrawTransition(overlay,panel,compact?0:1);
-        overlay.Show(); overlay.Present();
-        Hide(); ball.Hide();
-        var watch=System.Diagnostics.Stopwatch.StartNew();
-        const double duration=135; // 单次过渡时长，毫秒。
-        frames.Tick+=delegate {
-            if (IsDisposed || Disposing) { overlay.Close(); return; }
-            float time=(float)Math.Min(1,watch.Elapsed.TotalMilliseconds/duration);
-            DrawTransition(overlay,panel,compact ? time : 1-time);
-            overlay.Present();
-            if (time>=1) {
-                frames.Stop();
+        using(var panel=new Bitmap(Width,Height,PixelFormat.Format32bppRgb))
+        using(var overlay=new LayerWindow(bounds.Size) { Location=bounds.Location }) {
+            try {
+                capturing=true;
+                DrawToBitmap(panel,ClientRectangle);
+                capturing=false;
+                var frame=Task.Run((Func<int>)DwmFlush);
+                DrawTransition(overlay,panel,compact?0:1);
+                overlay.Show(); overlay.Present();
+                Hide(); ball.Hide();
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                double duration=compact?135:110; // 收起、展开的时长，单位为毫秒。
+                // 绘制当前帧时等待下一次桌面刷新，不阻塞界面线程。
+                while (true) {
+                    int status=await frame;
+                    if (IsDisposed || Disposing) return;
+                    float time=(float)(watch.Elapsed.TotalMilliseconds/duration);
+                    if (status!=0 || time>=1) break;
+                    frame=Task.Run((Func<int>)DwmFlush);
+                    DrawTransition(overlay,panel,compact ? time : 1-time);
+                    overlay.Present();
+                }
                 ShowView(compact);
-                overlay.Close();
+            } finally {
+                switching=capturing=false;
             }
-        };
-        frames.Start();
+        }
     }
     void ShowView(bool compact)
     {
@@ -1229,9 +1234,17 @@ class FloatingWindow : Form
             using(var bg=new SolidBrush(Color.FromArgb((int)(255*card),BackColor)))
             using(var pen=new Pen(Color.FromArgb((int)(255*card),edge),scale)) {
                 g.FillPath(bg,shape);
-                g.SetClip(shape);
-                DrawFaded(g,panel,new RectangleF(x-ax*size,y-ay*size,Width*size,Height*size),1-Ease(t,.06f,.56f));
-                g.ResetClip();
+                if (k==0) {
+                    g.SetClip(shape);
+                    g.DrawImageUnscaled(panel,Left-surface.Left,Top-surface.Top);
+                    g.ResetClip();
+                } else if (t<.68f) {
+                    g.SetClip(shape);
+                    g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                    DrawFaded(g,panel,new RectangleF(x-ax*size,y-ay*size,Width*size,Height*size),1-Ease(t,.06f,.68f));
+                    g.ResetClip();
+                    g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                }
                 g.DrawPath(pen,shape);
             }
         }
@@ -1679,7 +1692,7 @@ class FloatingWindow : Form
             grip=next; refresh=true;
         }
         HoverAt(grip==0 && ClientRectangle.Contains(p)?Hit(p):-1,refresh);
-        if (grip!=0) Cursor=grip==64 ? Cursors.Hand : grip==5 || grip==10 ? Cursors.SizeNWSE :
+        if (grip!=0) Cursor=grip==64 ? LayerWindow.LinkCursor : grip==5 || grip==10 ? Cursors.SizeNWSE :
             grip==6 || grip==9 ? Cursors.SizeNESW : grip==4 || grip==8 ? Cursors.SizeNS : Cursors.SizeWE;
     }
     void HoverAt(int hit,bool refresh)
@@ -1695,7 +1708,7 @@ class FloatingWindow : Form
             hover=hit;
             if (glow.Moving || sortHover.Moving || rowTop.Moving || rowLight.Moving) feedback.Start();
         } else if (!refresh) return;
-        Cursor=IsButton(hit) ? Cursors.Hand : Cursors.Default;
+        Cursor=IsButton(hit) ? LayerWindow.LinkCursor : Cursors.Default;
         string text="";
         if (hit==0 && HasQuota) text=HeaderHint();
         if (hit==3) text=byTime?"最近活跃的对话在前。点击改按累计周占比排序。":"累计周占比从高到低。点击改按最近活动时间排序。";
