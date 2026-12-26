@@ -18,6 +18,9 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+
 static class IndexDb
 {
     const string Sql = "winsqlite3.dll";
