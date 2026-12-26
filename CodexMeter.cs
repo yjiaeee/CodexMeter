@@ -1,0 +1,1438 @@
+// Copyright (C) 2026 Yjiae
+// SPDX-License-Identifier: GPL-3.0-only
+// Distributed without warranty. See LICENSE for the full terms.
+
+// csc /target:winexe /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /win32icon:CodexMeter.ico CodexMeter.cs
+using System;
+using System.IO;
+using System.Text;
+using System.Linq;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using Map = System.Collections.Generic.Dictionary<string, object>;
+
+static class IndexDb
+{
+    const string Sql = "winsqlite3.dll";
+    [DllImport(Sql, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport(Sql, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+    [DllImport(Sql, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_prepare_v2(IntPtr db, byte[] text, int length, out IntPtr stmt, IntPtr tail);
+    [DllImport(Sql, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_step(IntPtr stmt);
+    [DllImport(Sql, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr sqlite3_column_text16(IntPtr stmt, int col);
+    [DllImport(Sql, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_finalize(IntPtr stmt);
+
+    public static List<string[]> Threads(string home, long since)
+    {
+        if (!Directory.Exists(home)) return new List<string[]>();
+        var file=Directory.GetFiles(home,"state_*.sqlite").OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
+        if (file==null) return new List<string[]>();
+        IntPtr db=IntPtr.Zero;
+        try {
+            if (sqlite3_open_v2(Encoding.UTF8.GetBytes(file+"\0"),out db,1,IntPtr.Zero)!=0) throw new IOException();
+            var columns=new HashSet<string>(Query(db,"PRAGMA table_info(threads)",2).Select(r=>r[1]));
+            if (columns.Count==0) return new List<string[]>();
+            bool edges=Query(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'",1).Count>0;
+            string title=columns.Contains("name") ? "coalesce(nullif(t.name,''),t.title)" : "t.title";
+            string owner=columns.Contains("creator_account_id") ? "coalesce(t.creator_account_id,'')" : "''";
+            if (columns.Contains("creator_user_id")) owner+="||':'||coalesce(t.creator_user_id,'')";
+            string sql="SELECT t.id,"+(edges?"s.parent_thread_id":"''")+",substr("+title+",1,150),"+
+                "t.rollout_path,t.created_at,t.updated_at,"+(columns.Contains("model")?"t.model":"''")+","+owner+
+                " FROM threads t"+(edges?" LEFT JOIN thread_spawn_edges s ON s.child_thread_id=t.id":"")+
+                " WHERE t.updated_at>="+since+
+                (columns.Contains("thread_source")?" AND coalesce(t.thread_source,'')!='guardian_review'":"")+
+                " ORDER BY t.updated_at DESC,"+(columns.Contains("updated_at_ms")?" t.updated_at_ms DESC,":"")+" t.id DESC";
+            return Query(db,sql,8);
+        } finally { if (db!=IntPtr.Zero) sqlite3_close(db); }
+    }
+
+    static List<string[]> Query(IntPtr db,string sql,int fields)
+    {
+        var result=new List<string[]>();
+        IntPtr stmt=IntPtr.Zero;
+        try {
+            var query=Encoding.UTF8.GetBytes(sql+"\0");
+            if (sqlite3_prepare_v2(db, query, -1, out stmt, IntPtr.Zero) != 0) throw new IOException();
+            int status;
+            while ((status=sqlite3_step(stmt)) == 100) {
+                var row = new string[fields];
+                for (int i=0; i<row.Length; i++)
+                    row[i] = Marshal.PtrToStringUni(sqlite3_column_text16(stmt,i)) ?? "";
+                result.Add(row);
+            }
+            if (status!=101) throw new IOException();
+        } finally {
+            if (stmt!=IntPtr.Zero) sqlite3_finalize(stmt);
+        }
+        return result;
+    }
+}
+
+class QuotaCycle
+{
+    public long End;
+    public double Stamp, Used, Weight;
+    public double Share(double weight) { return Weight>0 ? Used*weight/Weight : 0; }
+}
+
+struct Charge
+{
+    public double At, Weight;
+    public long Tokens;
+}
+
+class CycleUsage
+{
+    public long Tokens;
+    public double Weight;
+    public readonly List<Charge> Recent=new List<Charge>();
+}
+
+class Chat
+{
+    public string Name, Parent, Model, Speed;
+    public long Created, Updated, Position, LastTotal;
+    public double LastActivity, Started;
+    public readonly Dictionary<QuotaCycle,CycleUsage> Usage=new Dictionary<QuotaCycle,CycleUsage>();
+    public readonly List<Charge> Unassigned=new List<Charge>();
+    public bool Active { get { return Started>0; } }
+    public readonly List<Period> Runs=new List<Period>();
+}
+
+struct Period
+{
+    public readonly double Start, End;
+    public Period(double start,double end) { Start=start; End=end; }
+}
+
+class Row
+{
+    public string Name;
+    public bool Active;
+    public double Cost, Time, Percent, ThisWeek, Seconds, TotalSeconds, PerHour;
+    public double LifetimeRate { get { return TotalSeconds>0 ? Percent*3600/TotalSeconds : 0; } }
+    public long Tokens;
+    public readonly List<Period> Runs=new List<Period>();
+
+    // 主对话与子代理的重叠时段只计一次，同时统计累计和本周的运行时长。
+    public void Measure(double weekStart, double now)
+    {
+        double through=0;
+        foreach (var run in Runs.OrderBy(r=>r.Start)) {
+            double start=Math.Max(through,run.Start), end=Math.Min(run.End,now);
+            if (end<=start) continue;
+            TotalSeconds+=end-start;
+            Seconds+=Math.Max(0,end-Math.Max(weekStart,start));
+            through=end;
+        }
+        Runs.Clear();
+    }
+}
+
+class Meter
+{
+    public const long Week = 604800;
+    public static readonly DateTime Epoch = new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc);
+    readonly string home;
+    readonly Dictionary<string,Chat> chats = new Dictionary<string,Chat>();
+    readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    readonly byte[] buffer = new byte[131072];
+    const int ActiveLimit=1800; // 长时间无更新的异常退出会话不再显示为运行中。
+    const int RateSeconds=600; // 近期消耗的平滑窗口，单位为秒。
+    const int ResetTolerance=120; // 同一额度周期的重置时间可能相差数秒。
+    readonly List<QuotaCycle> cycles=new List<QuotaCycle>();
+    long checkedAt;
+    QuotaCycle current;
+    string account;
+    public long Reset { get { return current==null?0:current.End; } }
+    public double Used { get { return current==null?0:current.Used; } }
+    public Meter(string folder) { home=folder; }
+
+    // OpenAI 个人版标准速率，每百万未缓存输入、缓存输入、输出的点数。
+    // https://help.openai.com/en/articles/12642688
+    static double Cost(Chat chat, long input, long cached, long output)
+    {
+        double rate=200, discount=.05, generation=5;
+        string model=chat.Model;
+        switch (model) {
+            case "gpt-6.1-sol": case "gpt-6.2-sol": rate=50; break;
+            case "gpt-6.1-terra": rate=25; break;
+            case "gpt-6-astra": rate=250; discount=.1; break;
+            case "gpt-6-sol": rate=50; discount=.1; break;
+            case "gpt-6-luna": rate=2.5; discount=.1; break;
+            case "gpt-5.6-sol": rate=125; discount=.1; generation=6; break;
+            case "gpt-5.6-terra": rate=50; discount=.1; generation=6; break;
+            case "gpt-5.6-luna": rate=5; discount=.1; generation=6; break;
+            case "gpt-5.2": case "gpt-5.3-codex": rate=43.75; discount=.1; generation=8; break;
+        }
+        bool recent=model.StartsWith("gpt-6.2") || model.StartsWith("gpt-6.3");
+        if (chat.Speed=="priority" || chat.Speed=="fast") rate*=recent ? 2 : 2.5;
+        if (chat.Speed=="ultrafast") rate*=recent ? 6 : 8;
+        return rate*(input-cached+cached*discount+output*generation)/1000000;
+    }
+
+    static object Get(Map m, string k)
+    {
+        object v;
+        return m!=null && m.TryGetValue(k,out v) ? v : null;
+    }
+
+    static Map Window(Map msg)
+    {
+        var limits=Get(msg,"rate_limits") as Map;
+        string id=(string)Get(limits,"limit_id");
+        if (!String.IsNullOrEmpty(id) && id!="codex") return null;
+        var w=Get(limits,"primary") as Map;
+        if (Convert.ToInt32(Get(w,"window_minutes"))!=10080) w=Get(limits,"secondary") as Map;
+        return Convert.ToInt32(Get(w,"window_minutes"))==10080 ? w : null;
+    }
+
+    QuotaCycle Observe(Map window,double at)
+    {
+        long end=Convert.ToInt64(Get(window,"resets_at"));
+        if (end<=0 || at<end-Week-ResetTolerance || at>=end+ResetTolerance) return null;
+        var cycle=cycles.Find(q=>Math.Abs(q.End-end)<=ResetTolerance);
+        if (cycle==null) cycles.Add(cycle=new QuotaCycle());
+        if (at>cycle.Stamp) {
+            cycle.Stamp=at;
+            cycle.End=end;
+            cycle.Used=Convert.ToDouble(window["used_percent"]);
+        }
+        return cycle;
+    }
+
+    static void Assign(Chat chat,QuotaCycle cycle,Charge charge,long now)
+    {
+        CycleUsage usage;
+        if (!chat.Usage.TryGetValue(cycle,out usage))
+            chat.Usage[cycle]=usage=new CycleUsage();
+        cycle.Weight+=charge.Weight;
+        usage.Weight+=charge.Weight;
+        usage.Tokens+=charge.Tokens;
+        if (charge.At>now-RateSeconds) usage.Recent.Add(charge);
+    }
+
+    // 只解析顶层用量、模型设置及生命周期事件，跳过正文和工具输出。
+    void Event(Chat chat, string line, long now)
+    {
+        var e=json.DeserializeObject(line) as Map;
+        var msg=Get(e,"payload") as Map;
+        var type=(string)Get(msg,"type");
+        if ((string)Get(e,"type")!="event_msg") return;
+        if (type=="thread_settings_applied") {
+            var cfg=Get(msg,"thread_settings") as Map;
+            chat.Model=(string)Get(cfg,"model") ?? chat.Model;
+            chat.Speed=(string)Get(cfg,"service_tier");
+            return;
+        }
+        var stamp=DateTime.Parse((string)e["timestamp"],CultureInfo.InvariantCulture,DateTimeStyles.AdjustToUniversal);
+        double at=(stamp-Epoch).TotalSeconds;
+        if (at<chat.Created) return;
+        if (type!="token_count") {
+            double start=Convert.ToDouble(Get(msg,"started_at"));
+            if (start>0 && start<chat.Created-1) return;
+            if (type=="task_started") {
+                chat.Started=start>0 && at-start>1 ? start : at;
+            } else {
+                if (chat.Active) start=chat.Started;
+                double duration=Convert.ToDouble(Get(msg,"duration_ms"))/1000;
+                if (start==0 && duration>0) start=at-duration;
+                if (start>0) chat.Runs.Add(new Period(start,duration>0 ? start+duration : at));
+                chat.Started=0;
+            }
+            chat.LastActivity=at;
+            return;
+        }
+        var cycle=Observe(Window(msg),at);
+        var info=Get(msg,"info") as Map;
+        var total=Get(info,"total_token_usage") as Map;
+        var last=Get(info,"last_token_usage") as Map;
+        long count=Convert.ToInt64(Get(total,"total_tokens"));
+        if (last==null || count==chat.LastTotal) return;
+        chat.LastTotal=count;
+        long input=Convert.ToInt64(last["input_tokens"]), output=Convert.ToInt64(last["output_tokens"]);
+        var charge=new Charge { At=at,Tokens=input+output,
+            Weight=Cost(chat,input,Convert.ToInt64(Get(last,"cached_input_tokens")),output) };
+        if (cycle==null) chat.Unassigned.Add(charge);
+        else Assign(chat,cycle,charge,now);
+        chat.LastActivity=at;
+    }
+
+    static readonly string[] Types = { "token_count", "task_started", "task_complete", "turn_aborted", "thread_settings_applied" };
+    void ReadLog(Chat c, string file, long now)
+    {
+        using (var f=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+            long end=f.Length;
+            if (end<c.Position) { restart=true; return; }
+            if (end==c.Position) return;
+            f.Position=c.Position;
+            int carry=0;
+            bool skip=false;
+            while (f.Position<end) {
+                int n=f.Read(buffer,carry,(int)Math.Min(buffer.Length-carry,end-f.Position));
+                if (n==0) break;
+                n+=carry;
+                int start=0, lf;
+                while ((lf=Array.IndexOf(buffer,(byte)10,start,n-start))>=0) {
+                    if (!skip && lf-start<65536) {
+                        string head=Encoding.UTF8.GetString(buffer,start,Math.Min(170,lf-start));
+                        int pos=head.IndexOf("\"type\":\"event_msg\",\"payload\":{\"type\":\"",StringComparison.Ordinal);
+                        if (pos>=0) {
+                            int a=head.IndexOf("\"type\":\"",pos+8,StringComparison.Ordinal)+8;
+                            int b=head.IndexOf('"',a);
+                            if (b>a && Array.IndexOf(Types,head.Substring(a,b-a))>=0) {
+                                try { Event(c,Encoding.UTF8.GetString(buffer,start,lf-start),now); }
+                                catch (ArgumentException) {} catch (FormatException) {}
+                            }
+                        }
+                    }
+                    skip=false;
+                    start=lf+1;
+                }
+                // 下一次从最后一个完整换行点继续。
+                if (start>0) c.Position=f.Position-n+start;
+                carry=n-start;
+                if (carry==buffer.Length) { skip=true; carry=0; }
+                if (carry>0) Buffer.BlockCopy(buffer,start,buffer,0,carry);
+            }
+        }
+    }
+
+    bool restart;
+    public List<Row> Read(long now)
+    {
+        var rows=IndexDb.Threads(home,Math.Max(0,checkedAt-ActiveLimit));
+        if (restart || (rows.Count>0 && account!=rows[0][7])) {
+            if (checkedAt!=0) rows=IndexDb.Threads(home,0);
+            account=rows.Count==0 ? null : rows[0][7];
+            chats.Clear(); cycles.Clear(); checkedAt=0; restart=false;
+        }
+        foreach (var r in rows) {
+            long updated=long.Parse(r[5]);
+            if (r[7]!=account) continue;
+            Chat c;
+            if (!chats.TryGetValue(r[0],out c))
+                chats[r[0]]=c=new Chat { Created=long.Parse(r[4]), Model=r[6] };
+            c.Name=String.IsNullOrWhiteSpace(r[2]) ? "未命名对话" : r[2].Replace('\n',' ').Replace('\r',' ').Trim();
+            c.Parent=r[1]; c.Updated=updated;
+            if (!c.Active && c.Position>0 && updated<checkedAt-10) continue;
+            string path=r[3].StartsWith(@"\\?\") ? r[3].Substring(4) : r[3];
+            if (File.Exists(path)) try { ReadLog(c,path,now); }
+            catch (FileNotFoundException) {} catch (DirectoryNotFoundException) {}
+        }
+        if (chats.Count!=0) checkedAt=now;
+        if (restart) return Read(now);
+        current=cycles.OrderByDescending(q=>q.Stamp).FirstOrDefault();
+        if (current!=null && current.End<=now) current=null;
+        if (current==null) return new List<Row>();
+
+        // 个别用量事件没有额度快照，按发生时间匹配已知周期。
+        foreach (var chat in chats.Values) {
+            for (int i=chat.Unassigned.Count-1;i>=0;i--) {
+                var charge=chat.Unassigned[i];
+                var cycle=cycles.Where(q=>charge.At>=q.End-Week && charge.At<q.End)
+                    .OrderByDescending(q=>q.Stamp).FirstOrDefault();
+                if (cycle!=null) Assign(chat,cycle,charge,now);
+                if (cycle!=null || charge.At<now-Week) chat.Unassigned.RemoveAt(i);
+            }
+        }
+        var grouped=new Dictionary<string,Row>();
+        foreach (var pair in chats) {
+            var c=pair.Value;
+            bool live=c.Active && now-Math.Max(c.Updated,c.LastActivity)<ActiveLimit;
+            if (!live && c.Usage.Count==0 && c.Runs.Count==0) continue;
+            string root=pair.Key;
+            Chat parent;
+            for (int i=0;i<16 && chats.TryGetValue(root,out parent) && parent.Parent!="";i++)
+                root=parent.Parent;
+            Row item;
+            if (!grouped.TryGetValue(root,out item))
+                grouped[root]=item=new Row { Name=chats.ContainsKey(root)?chats[root].Name:c.Name };
+            item.Active|=live;
+            item.Runs.AddRange(c.Runs);
+            if (c.Active) item.Runs.Add(new Period(c.Started,live ? now : c.LastActivity));
+            foreach (var entry in c.Usage) {
+                var usage=entry.Value;
+                item.Percent+=entry.Key.Share(usage.Weight);
+                if (entry.Key!=current) continue;
+                item.Cost+=usage.Weight;
+                item.Tokens+=usage.Tokens;
+                usage.Recent.RemoveAll(s=>s.At<=now-RateSeconds);
+                // 三角核在平滑窗口内积分为 1，输出周额度百分点/小时。
+                foreach (var sample in usage.Recent) {
+                    double age=Math.Max(0,now-sample.At);
+                    item.PerHour+=current.Share(sample.Weight)*(1-age/RateSeconds)*7200/RateSeconds;
+                }
+            }
+            item.Time=Math.Max(item.Time,c.LastActivity);
+        }
+        var result=grouped.Values.Where(r=>r.Tokens>0 || r.Active).ToList();
+        foreach (var r in result) {
+            r.ThisWeek=current.Share(r.Cost);
+            r.Measure(Reset-Week,now);
+        }
+        return result;
+    }
+}
+
+
+struct Glide
+{
+    public float Value;
+    float from,goal;
+    int start;
+    public bool Moving { get { return Value!=goal; } }
+
+    public void Set(float target,bool instant=false)
+    {
+        if (goal==target && !instant) return;
+        from=Value; goal=target; start=Environment.TickCount;
+        if (instant) Value=target;
+    }
+    public void Step()
+    {
+        if (!Moving) return;
+        float left=1-unchecked(Environment.TickCount-start)/135f;
+        Value=left<=0 ? goal : goal+(from-goal)*left*left*left;
+    }
+}
+
+class LayerWindow : Form
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Blend { public byte op,flags,opacity,alpha; }
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd,IntPtr dst,ref Point pos,ref Size size,
+        IntPtr src,ref Point origin,int key,ref Blend blend,int flags);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr h);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr h);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc,int[] info,uint usage,out IntPtr bits,IntPtr section,uint offset);
+    protected override CreateParams CreateParams {
+        get { var cp=base.CreateParams; cp.ExStyle|=0x80000|0x80|0x08000000; return cp; }
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    readonly IntPtr dc,dib,old;
+    public readonly Bitmap canvas;
+    public readonly Graphics drawing;
+
+    public LayerWindow(Size size)
+    {
+        FormBorderStyle=FormBorderStyle.None;
+        StartPosition=FormStartPosition.Manual;
+        ShowInTaskbar=false;
+        TopMost=true;
+        AutoScaleMode=AutoScaleMode.None;
+        Size=size;
+        // 顶向下的 32 位位图保留预乘透明度，同一过渡的各帧复用像素内存。
+        dc=CreateCompatibleDC(IntPtr.Zero);
+        IntPtr pixels;
+        int[] header={40,Width,-Height,(32<<16)|1,0,0,0,0,0,0};
+        dib=CreateDIBSection(dc,header,0,out pixels,IntPtr.Zero,0);
+        old=SelectObject(dc,dib);
+        canvas=new Bitmap(Width,Height,Width*4,System.Drawing.Imaging.PixelFormat.Format32bppPArgb,pixels);
+        drawing=Graphics.FromImage(canvas);
+        drawing.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+    }
+    public void Present()
+    {
+        drawing.Flush();
+        var pos=Location; var size=Size; var pt=Point.Empty;
+        var blend=new Blend { opacity=255,alpha=1 };
+        UpdateLayeredWindow(Handle,IntPtr.Zero,ref pos,ref size,dc,ref pt,0,ref blend,2);
+    }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !IsDisposed) {
+            drawing.Dispose(); canvas.Dispose();
+            SelectObject(dc,old); DeleteObject(dib); DeleteDC(dc);
+        }
+        base.Dispose(disposing);
+    }
+}
+
+sealed class UsageBall : LayerWindow
+{
+    readonly Action open;
+    readonly float scale;
+    Point origin, press;
+    bool dragged;
+    Glide focus;
+    double remaining=-2,rate=-1;
+    readonly Timer motion=new Timer { Interval=80 };
+    readonly System.Drawing.Drawing2D.GraphicsPath disk=new System.Drawing.Drawing2D.GraphicsPath();
+    readonly PointF[] wave=new PointF[27];
+    readonly SolidBrush[] water={ new SolidBrush(Color.FromArgb(4,16,27)), new SolidBrush(Color.FromArgb(73,111,137)),
+        new SolidBrush(Color.FromArgb(44,82,110)), new SolidBrush(Color.FromArgb(21,55,82)) };
+    readonly Bitmap face;
+
+    public UsageBall(float dpi,Action expand) : base(new Size((int)Math.Round(52*dpi),(int)Math.Round(52*dpi)))
+    {
+        scale=dpi; open=expand;
+        Cursor=Cursors.Hand;
+        face=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        disk.AddEllipse(4,4,44,44);
+        wave[25]=new PointF(48,48); wave[26]=new PointF(4,48);
+        motion.Tick+=delegate {
+            if (focus.Moving) { focus.Step(); Schedule(); }
+            Render();
+        };
+    }
+
+    static string RateText(double rate)
+    {
+        if (rate<0) return "—";
+        if (rate==0) return "0";
+        if (rate<.01) return "<.01";
+        if (rate>=1000) return (rate/1000).ToString("0.#")+"k";
+        return rate.ToString(rate<10 ? "0.##" : rate<100 ? "0.#" : "0");
+    }
+
+    void MakeFace()
+    {
+        using (var g=Graphics.FromImage(face)) {
+            g.Clear(Color.Transparent);
+            g.ScaleTransform(scale,scale);
+            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            if (rate==0) {
+                g.TranslateTransform(26,26);
+                g.RotateTransform(45);
+                using (var path=new System.Drawing.Drawing2D.GraphicsPath())
+                using (var fill=new SolidBrush(Color.FromArgb(69,83,93))) {
+                    path.AddArc(-7,-7,6,6,180,90);
+                    path.AddArc(1,-7,6,6,270,90);
+                    path.AddArc(1,1,6,6,0,90);
+                    path.AddArc(-7,1,6,6,90,90);
+                    path.CloseFigure();
+                    g.FillPath(fill,path);
+                }
+                return;
+            }
+            string text=RateText(rate);
+            g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using(var digits=new Font("Segoe UI Semibold",text.Length>3?14:16,GraphicsUnit.Pixel))
+            using(var unit=new Font("Segoe UI",10,GraphicsUnit.Pixel))
+            using(var fmt=new StringFormat { Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center })
+            using(var shadow=new SolidBrush(Color.FromArgb(125,2,10,18))) {
+                g.DrawString(text,digits,shadow,new PointF(26,22.5f),fmt);
+                g.DrawString(text,digits,Brushes.White,new PointF(26,21.5f),fmt);
+                g.DrawString("%/h",unit,shadow,new PointF(26,35.5f),fmt);
+                g.DrawString("%/h",unit,Brushes.White,new PointF(26,34.5f),fmt);
+            }
+        }
+    }
+
+    void Render()
+    {
+        if (remaining==-2 || IsDisposed || Disposing) return;
+        drawing.Clear(Color.Transparent);
+        drawing.ScaleTransform(scale,scale);
+        drawing.FillEllipse(water[0],4,4,44,44);
+        if (rate>0) {
+            // 10%/h 对应半高，平方根压缩量程，使低速和高速仍可区分。
+            drawing.SetClip(disk);
+            double level=46-40/(1+Math.Sqrt(10/rate));
+            double phase=System.Diagnostics.Stopwatch.GetTimestamp()*(2*Math.PI/System.Diagnostics.Stopwatch.Frequency);
+            for (int k=0;k<3;k++) {
+                double shift=phase*(k==0?.24:k==1?-.31:.38)+k*2.1;
+                for (int i=0;i<=24;i++) {
+                    double y=level+(k-1)*2.4+2.2*Math.Sin(i*(.22+.04*k)+shift);
+                    wave[i]=new PointF(4+44*i/24f,(float)Math.Max(4,Math.Min(48,y)));
+                }
+                drawing.FillPolygon(water[k+1],wave);
+            }
+            drawing.ResetClip();
+        }
+        float f=focus.Value, r=22.25f+f*(f<0?1.3f:.65f);
+        using (var ring=new Pen(Color.FromArgb(38,51,62),3.5f+f*.7f)) {
+            drawing.DrawEllipse(ring,26-r,26-r,2*r,2*r);
+            ring.StartCap=ring.EndCap=System.Drawing.Drawing2D.LineCap.Round;
+            int light=(int)(f*42);
+            ring.Color=Color.FromArgb(151+light,164+light,171+light);
+            if (remaining>=100) drawing.DrawEllipse(ring,26-r,26-r,2*r,2*r);
+            else if (remaining>0) drawing.DrawArc(ring,26-r,26-r,2*r,2*r,-90,(float)(remaining*3.6));
+        }
+        drawing.ResetTransform();
+        drawing.DrawImageUnscaled(face,0,0);
+        if (Visible) Present();
+    }
+
+    public void RefreshValue(double left,double speed)
+    {
+        if (left==remaining && rate==speed) return;
+        remaining=left; rate=speed;
+        MakeFace();
+        Render();
+        Schedule();
+    }
+    void Schedule()
+    {
+        motion.Interval=focus.Moving ? 15 : 80;
+        motion.Enabled=Visible && (focus.Moving || rate>0);
+    }
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        base.OnMouseEnter(e);
+        if (!Capture) { focus.Set(1); Schedule(); }
+    }
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (!Capture) { focus.Set(0); Schedule(); }
+    }
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Disposing || IsDisposed) return;
+        if (!Visible) focus.Set(0,true);
+        Schedule();
+        if (Visible) Render();
+    }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !IsDisposed) {
+            motion.Dispose(); disk.Dispose(); face.Dispose();
+            foreach (var brush in water) brush.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    public void MoveTo(Point pos)
+    {
+        var a=Screen.FromPoint(new Point(pos.X+Width/2,pos.Y+Height/2)).WorkingArea;
+        Location=new Point(Math.Max(a.Left,Math.Min(a.Right-Width,pos.X)),Math.Max(a.Top,Math.Min(a.Bottom-Height,pos.Y)));
+    }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button!=MouseButtons.Left) return;
+        Capture=true; dragged=false; press=Cursor.Position; origin=Location;
+        focus.Set(-1,true); Render(); Schedule();
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (!Capture || e.Button!=MouseButtons.Left) return;
+        int dx=Cursor.Position.X-press.X, dy=Cursor.Position.Y-press.Y;
+        if (!dragged && Math.Max(Math.Abs(dx),Math.Abs(dy))<4*scale) return;
+        if (!dragged) { dragged=true; focus.Set(1); Schedule(); }
+        MoveTo(new Point(origin.X+dx,origin.Y+dy));
+    }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button!=MouseButtons.Left) return;
+        Capture=false;
+        if (!dragged && ClientRectangle.Contains(e.Location)) {
+            focus.Set(0,true); Render(); open();
+        }
+    }
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && Visible) {
+            focus.Set(ClientRectangle.Contains(PointToClient(Cursor.Position))?1:0);
+            Schedule();
+        }
+    }
+}
+
+class FloatingWindow : Form
+{
+    const string Caption="Codex 周额度";
+    const string Preferences=@"HKEY_CURRENT_USER\Software\CodexMeter";
+    const int RestoreMessage=0x8001;
+    const int Start=88, Step=32, MinName=148, MinShare=74, MinRate=96;
+    const int MinPanel=MinName+MinShare+2*MinRate+8;
+    int widthDip=492, maxRows=8, shareWidth=76, rateWidth=98, lifetimeWidth=98;
+    int lifetimeLeft { get { return widthDip-8-lifetimeWidth; } }
+    int rateLeft { get { return lifetimeLeft-rateWidth; } }
+    int shareLeft { get { return rateLeft-shareWidth; } }
+    int barLeft { get { return widthDip-137; } }
+    int grip, dragging, startShare, startRate, startLifetime, startRows, startWidth;
+    float thumbGrab;
+    float ThumbHeight { get { return Math.Max(14,Step*visible*visible/(float)rows.Count); } }
+    float ThumbTop { get { return Start+(Step*visible-ThumbHeight)*scroll.Value/(rows.Count-visible); } }
+    Rectangle startBounds, workArea;
+    Point dragOrigin;
+    readonly float scale;
+    readonly Font body, small, number, compactNumber, title, value;
+    readonly Color ink=Color.FromArgb(31,35,43), muted=Color.FromArgb(98,106,119),
+        accent=Color.FromArgb(42,104,209), green=Color.FromArgb(20,158,99),
+        faint=Color.FromArgb(243,245,248), edge=Color.FromArgb(218,222,229);
+    readonly ToolTip tip=new ToolTip { ShowAlways=true, InitialDelay=350, ReshowDelay=60, AutoPopDelay=15000 };
+    readonly Timer timer=new Timer();
+    readonly NotifyIcon tray=new NotifyIcon();
+    readonly ToolStripMenuItem ballOnMinimize=new ToolStripMenuItem("最小化时显示悬浮球") { CheckOnClick=true };
+    readonly ContextMenuStrip menu=new ContextMenuStrip();
+    readonly Meter meter;
+    readonly UsageBall ball;
+    readonly Bitmap mark;
+    Rectangle? expandedAt;
+    readonly string startup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"CodexMeter.lnk");
+    List<Row> rows=new List<Row>(), previous=new List<Row>();
+    int offset, hover=-1, pressed=-1, lastButton, visible=8;
+    readonly Timer feedback=new Timer { Interval=15 };
+    Glide glow, rowTop, rowLight, tab, scroll;
+    bool byTime,switching,capturing,restoring,exiting;
+    double used,peakRate,peakLifetime,activeRate;
+    string activeRateText="—";
+    long reset;
+    string note="正在读取本周用量…";
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string type, string caption);
+
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        bool compact=args.Contains("--ball");
+        bool first;
+        using (var single=new System.Threading.Mutex(true,@"Local\CodexWeeklyMeter",out first)) {
+            if (!first) {
+                if (compact) return;
+                IntPtr window=FindWindow(null,Caption);
+                if (window!=IntPtr.Zero) SendMessage(window,RestoreMessage,IntPtr.Zero,IntPtr.Zero);
+                return;
+            }
+            SetProcessDPIAware();
+            Application.EnableVisualStyles();
+            var home=Environment.GetEnvironmentVariable("CODEX_HOME") ??
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex");
+            using (var app=new FloatingWindow(home)) {
+                app.FormClosed+=delegate { Application.ExitThread(); };
+                app.StartMonitor(compact);
+                Application.Run();
+            }
+        }
+    }
+
+    public void StartMonitor(bool compact)
+    {
+        if (compact) ToBall(); else Show();
+        BeginInvoke(new Action(async delegate { await Poll(); }));
+    }
+
+    public FloatingWindow(string home)
+    {
+        meter=new Meter(home);
+        Text=Caption;
+        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        mark=Icon.ToBitmap();
+        tray.Icon=Icon;
+        tray.Text=Caption;
+        var expand=menu.Items.Add("显示面板",null,delegate { RestorePanel(); });
+        var keep=new ToolStripMenuItem("收进托盘") { CheckOnClick=true };
+        tray.Visible=keep.Checked=!Equals(Registry.GetValue(Preferences,"KeepInTray",1),0);
+        ballOnMinimize.Enabled=keep.Checked;
+        ballOnMinimize.Checked=!Equals(Registry.GetValue(Preferences,"BallOnMinimize",1),0);
+        ballOnMinimize.Click+=delegate { SaveChoice("BallOnMinimize",ballOnMinimize.Checked); };
+        keep.Click+=delegate {
+            if (!keep.Checked && !Visible && !ball.Visible) RestorePanel();
+            tray.Visible=ballOnMinimize.Enabled=keep.Checked;
+            if (tray.Visible) UpdateTray();
+            SaveChoice("KeepInTray",keep.Checked);
+        };
+        menu.Items.Add(keep);
+        menu.Items.Add(ballOnMinimize);
+        menu.Items.Add(new ToolStripSeparator());
+        var autostart=new ToolStripMenuItem("开机自启");
+        autostart.Click+=delegate { ToggleStartup(); };
+        menu.Items.Add(autostart);
+        menu.Items.Add("退出",null,delegate { exiting=true; Close(); });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripLabel("By Yjiae") { ForeColor=muted, Padding=new Padding(0,3,0,3) });
+        menu.Opening+=delegate {
+            expand.Visible=!Visible;
+            autostart.Checked=StartupHere();
+        };
+        tray.ContextMenuStrip=ContextMenuStrip=menu;
+        tray.MouseClick+=delegate(object sender,MouseEventArgs e) {
+            if (e.Button==MouseButtons.Left) RestorePanel();
+        };
+        FormBorderStyle=FormBorderStyle.None;
+        StartPosition=FormStartPosition.Manual;
+        BackColor=Color.White;
+        DoubleBuffered=TopMost=true;
+        AutoScaleMode=AutoScaleMode.None;
+        using (var g=CreateGraphics()) scale=g.DpiX/96f;
+        body=Face("Microsoft YaHei UI",13,false);
+        small=Face("Microsoft YaHei UI",12,false);
+        number=Face("Segoe UI",14,false);
+        compactNumber=Face("Segoe UI",11,false);
+        title=Face("Microsoft YaHei UI",13,false);
+        value=Face("Segoe UI Semibold",20,false);
+        ball=new UsageBall(scale,RestorePanel) { ContextMenuStrip=menu };
+        var area=Screen.PrimaryScreen.WorkingArea;
+        ResizeRows(1);
+        Location=new Point(area.Right-Width-P(22),area.Top+P(46));
+        ball.MoveTo(new Point(area.Right-ball.Width-P(16),area.Top+area.Height/3));
+        Resize+=delegate {
+            if (WindowState==FormWindowState.Minimized && Visible && tray.Visible && !restoring) MinimizePanel();
+            if (WindowState==FormWindowState.Normal && visible!=Math.Max(1,Math.Min(maxRows,rows.Count))) SortRows();
+        };
+        feedback.Tick+=delegate { StepFeedback(); };
+        timer.Tick+=async delegate { await Poll(); };
+        FormClosing+=delegate(object sender,FormClosingEventArgs e) {
+            if (!exiting && tray.Visible && Visible && e.CloseReason==CloseReason.UserClosing) {
+                e.Cancel=true;
+                ToTray();
+            }
+        };
+        FormClosed+=delegate {
+            tray.Visible=false; tray.Dispose(); ball.Dispose(); menu.Dispose(); mark.Dispose();
+            timer.Dispose(); feedback.Dispose(); tip.Dispose();
+            foreach (var f in new[]{body,small,number,compactNumber,title,value}) f.Dispose();
+        };
+    }
+    static void SaveChoice(string key,bool enabled)
+    {
+        try { Registry.SetValue(Preferences,key,enabled?1:0); }
+        catch (Exception ex) { MessageBox.Show("本次设置已生效，但无法保存。\n"+ex.Message,Caption); }
+    }
+    bool StartupHere()
+    {
+        if (!File.Exists(startup)) return false;
+        try {
+            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            return String.Equals(shell.CreateShortcut(startup).TargetPath,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase);
+        } catch (COMException) { return false; }
+    }
+    void ToggleStartup()
+    {
+        try {
+            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            dynamic link=shell.CreateShortcut(startup);
+            string target=link.TargetPath;
+            if (File.Exists(startup) && String.Equals(target,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)) {
+                File.Delete(startup);
+            } else {
+                if (File.Exists(startup) && (File.Exists(target) || !String.Equals(Path.GetFileName(target),"CodexMeter.exe",StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException("启动文件夹已有同名快捷方式。");
+                link.TargetPath=Application.ExecutablePath;
+                link.Arguments="--ball";
+                link.WorkingDirectory=Application.StartupPath;
+                link.Save();
+            }
+        } catch (Exception ex) {
+            MessageBox.Show("无法更改开机自启。\n"+ex.Message,Caption,MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        }
+    }
+    void UpdateTray(bool prepareBall=false)
+    {
+        bool valid=reset!=0 && !note.StartsWith("暂时");
+        var running=rows.Where(r=>r.Active).OrderByDescending(r=>r.PerHour).ToList();
+        double left=Math.Max(0,Math.Min(100,100-used));
+        string text=valid ? String.Format("本周剩余 {0:0.#}%   已用 {1:0.#}%\n{2} 个运行中   近期均速合计 {3}%/h\n{4:MM/dd HH:mm} 重置",
+            left,used,running.Count,activeRateText,Local(reset)) : Caption+"\n"+note;
+        if (tray.Text!=text) tray.Text=text;
+        if (ball.Visible || prepareBall) {
+            if (valid && running.Count>0) {
+                text+="\n";
+                foreach (var r in running.Take(8)) {
+                    string title=ShortName(r.Name);
+                    text+="\n"+(title.Length>24 ? title.Substring(0,23)+"…" : title)+"    "+Rate(r);
+                }
+                if (running.Count>8) text+="\n另有 "+(running.Count-8)+" 个对话正在运行";
+            }
+            if (tip.GetToolTip(ball)!=text) tip.SetToolTip(ball,text);
+            ball.RefreshValue(valid?left:-1,valid?activeRate:-1);
+        }
+    }
+    void MinimizePanel()
+    {
+        if (!tray.Visible) WindowState=FormWindowState.Minimized;
+        else if (ballOnMinimize.Checked) ToBall();
+        else ToTray();
+    }
+    void ToTray()
+    {
+        if (switching) return;
+        ClearFeedback();
+        Hide(); ball.Hide();
+        UpdateTray();
+    }
+    void ToBall() { SwitchView(true); }
+    void RestorePanel() { SwitchView(false); }
+
+    void SwitchView(bool compact)
+    {
+        if (switching) return;
+        bool animate=compact ? Visible && WindowState==FormWindowState.Normal : ball.Visible;
+        if (compact && Visible) {
+            var panelBounds=WindowState==FormWindowState.Minimized ? RestoreBounds : Bounds;
+            if (panelBounds!=expandedAt) ball.MoveTo(new Point(panelBounds.Right-ball.Width,panelBounds.Top));
+        }
+        if (!compact && ball.Visible) {
+            var a=Screen.FromControl(ball).WorkingArea;
+            FitPanel(a);
+            var size=WindowState==FormWindowState.Minimized ? RestoreBounds.Size : Size;
+            var origin=new Point(Math.Max(a.Left,Math.Min(a.Right-size.Width,ball.Right-size.Width)),
+                Math.Max(a.Top,Math.Min(a.Bottom-size.Height,ball.Top)));
+            Location=origin;
+            expandedAt=new Rectangle(origin,size);
+        }
+        if (!animate || WindowState==FormWindowState.Minimized) { ShowView(compact); return; }
+
+        switching=true;
+        ClearFeedback();
+        tip.Hide(ball);
+        if (compact) UpdateTray(true);
+        var bounds=Rectangle.Union(Bounds,ball.Bounds);
+        var panel=new Bitmap(Width,Height,PixelFormat.Format24bppRgb);
+        var overlay=new LayerWindow(bounds.Size) { Location=bounds.Location };
+        var frames=new Timer { Interval=15 };
+        overlay.FormClosed+=delegate {
+            frames.Dispose(); panel.Dispose(); switching=false;
+        };
+        capturing=true;
+        DrawToBitmap(panel,ClientRectangle);
+        capturing=false;
+        DrawTransition(overlay,panel,compact?0:1);
+        overlay.Show(); overlay.Present();
+        Hide(); ball.Hide();
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        const double duration=135; // 单次过渡时长，毫秒。
+        frames.Tick+=delegate {
+            if (IsDisposed || Disposing) { overlay.Close(); return; }
+            float time=(float)Math.Min(1,watch.Elapsed.TotalMilliseconds/duration);
+            DrawTransition(overlay,panel,compact ? time : 1-time);
+            overlay.Present();
+            if (time>=1) {
+                frames.Stop();
+                ShowView(compact);
+                overlay.Close();
+            }
+        };
+        frames.Start();
+    }
+    void ShowView(bool compact)
+    {
+        if (compact) {
+            Hide();
+            ball.Show(); UpdateTray();
+        } else {
+            restoring=true;
+            ball.Hide(); Show();
+            WindowState=FormWindowState.Normal;
+            restoring=false;
+            Update(); Activate();
+        }
+    }
+
+    static float Ease(float t,float start,float end)
+    {
+        float v=Math.Max(0,Math.Min(1,(t-start)/(end-start)));
+        return v*v*(3-2*v);
+    }
+    static void DrawFaded(Graphics g,Bitmap source,RectangleF dest,float alpha)
+    {
+        if (alpha<=0) return;
+        using (var options=new ImageAttributes()) {
+            options.SetColorMatrix(new ColorMatrix { Matrix33=alpha });
+            options.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+            g.DrawImage(source,Rectangle.Round(dest),0,0,source.Width,source.Height,GraphicsUnit.Pixel,options);
+        }
+    }
+    void DrawTransition(LayerWindow surface,Bitmap panel,float t)
+    {
+        var g=surface.drawing;
+        g.Clear(Color.Transparent);
+        if (t>=1) {
+            g.DrawImageUnscaled(ball.canvas,ball.Left-surface.Left,ball.Top-surface.Top);
+            return;
+        }
+        // 面板按钮中心和悬浮球中心使用同一个屏幕坐标系。
+        float ax=P(barLeft+48), ay=P(23);
+        float x=Left-surface.Left+ax, y=Top-surface.Top+ay;
+        float k=Ease(t,.02f,.9f), size=1-k;
+        x+=(ball.Left-surface.Left+ball.Width*.5f-x)*k;
+        y+=(ball.Top-surface.Top+ball.Height*.5f-y)*k;
+        float card=1-Ease(t,.35f,.84f);
+        if (card>0) {
+            float pad=23*k;
+            using(var shape=Round((x-ax*size)/scale-pad,(y-ay*size)/scale-pad,
+                Width*size/scale+pad*2,Height*size/scale+pad*2,13*size+pad))
+            using(var bg=new SolidBrush(Color.FromArgb((int)(255*card),BackColor)))
+            using(var pen=new Pen(Color.FromArgb((int)(255*card),edge),scale)) {
+                g.FillPath(bg,shape);
+                g.SetClip(shape);
+                DrawFaded(g,panel,new RectangleF(x-ax*size,y-ay*size,Width*size,Height*size),1-Ease(t,.06f,.56f));
+                g.ResetClip();
+                g.DrawPath(pen,shape);
+            }
+        }
+        float grow=Ease(t,0,.9f), reveal=Ease(t,.35f,.91f);
+        float ring=(6+16.25f*grow)*scale, dot=(2+19*grow)*scale;
+        if (reveal<1) {
+            using(var pen=new Pen(Color.FromArgb((int)(255*(1-reveal)),muted),scale*(1.3f+2.2f*grow)))
+            using(var brush=new SolidBrush(Color.FromArgb((int)(255*(1-reveal)),muted))) {
+                g.DrawEllipse(pen,x-ring,y-ring,2*ring,2*ring);
+                g.FillEllipse(brush,x-dot,y-dot,2*dot,2*dot);
+            }
+        }
+        float diameter=ball.Width*ring/(22.25f*scale);
+        DrawFaded(g,ball.canvas,new RectangleF(x-diameter/2,y-diameter/2,diameter,diameter),reveal);
+    }
+    protected override void WndProc(ref Message msg)
+    {
+        if (msg.Msg==RestoreMessage) { RestorePanel(); return; }
+        base.WndProc(ref msg);
+    }
+    int P(double x) { return (int)Math.Round(scale*x); }
+    Font Face(string face,int size,bool bold)
+    {
+        return new Font(face,scale*size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
+    }
+
+    async Task Poll()
+    {
+        timer.Stop();
+        try {
+            var data=await Task.Run(()=>meter.Read((long)(DateTime.UtcNow-Meter.Epoch).TotalSeconds));
+            if (IsDisposed) return;
+            if (switching || dragging!=0) { timer.Start(); return; }
+            var next=meter.Reset==0 ? "等待 Codex 更新周额度" : data.Count==0 ? "本周暂无对话" : "";
+            bool changed=note!=next || used!=meter.Used || reset!=meter.Reset || data.Count!=rows.Count;
+            if (!changed) {
+                for (int i=0;i<data.Count;i++) {
+                    var a=data[i]; var b=previous[i];
+                    if (a.Name!=b.Name || a.Active!=b.Active || a.Tokens!=b.Tokens || a.Time!=b.Time || a.Cost!=b.Cost
+                        || a.Seconds!=b.Seconds || a.TotalSeconds!=b.TotalSeconds || a.Percent!=b.Percent || a.ThisWeek!=b.ThisWeek || a.PerHour!=b.PerHour)
+                        { changed=true; break; }
+                }
+            }
+            if (changed) {
+                note=next; used=meter.Used; reset=meter.Reset;
+                previous=rows=data; SortRows();
+            }
+        } catch (Exception) {
+            if (IsDisposed) return;
+            note="暂时无法读取 Codex，正在重试";
+            Invalidate();
+        }
+        if (tray.Visible || ball.Visible) UpdateTray();
+        timer.Interval=rows.Any(r=>r.Active) ? 3000 : 6000;
+        timer.Start();
+    }
+    void FitColumns(int width,int share,int recent,int lifetime)
+    {
+        widthDip=Math.Max(MinPanel,width);
+        int space=widthDip-MinName-8;
+        lifetimeWidth=Math.Min(lifetime,space-MinShare-MinRate);
+        rateWidth=Math.Min(recent,space-MinShare-lifetimeWidth);
+        shareWidth=Math.Min(share,space-rateWidth-lifetimeWidth);
+    }
+    void FitPanel(Rectangle area)
+    {
+        int width=Math.Min(widthDip,(int)(area.Width/scale));
+        int fit=Math.Max(1,((int)(area.Height/scale)-Start-10)/Step);
+        if (width==widthDip && maxRows<=fit) return;
+        FitColumns(width,shareWidth,rateWidth,lifetimeWidth);
+        maxRows=Math.Min(maxRows,fit);
+        ResizeRows(Math.Min(visible,maxRows));
+    }
+    void ResizeRows(int count)
+    {
+        int h=Start+count*Step+10;
+        visible=count;
+        var size=new Size(P(widthDip),P(h));
+        if (dragging!=0) {
+            int x=(dragging&1)!=0 ? startBounds.Right-size.Width : startBounds.Left;
+            int y=(dragging&4)!=0 ? startBounds.Bottom-size.Height : startBounds.Top;
+            Bounds=new Rectangle(new Point(x,y),size);
+        } else {
+            ClientSize=size;
+            var area=Screen.FromControl(this).WorkingArea;
+            if (Bottom>area.Bottom) Top=Math.Max(area.Top,area.Bottom-Height-P(10));
+        }
+        using (var outline=Round(0,0,widthDip,h,13)) Region=new Region(outline);
+    }
+    void SortRows()
+    {
+        int count=Math.Max(1,Math.Min(maxRows,rows.Count));
+        if (count!=visible && WindowState!=FormWindowState.Minimized) ResizeRows(count);
+        peakRate=peakLifetime=activeRate=0;
+        foreach (var r in rows) {
+            if (r.Active) activeRate+=r.PerHour;
+            peakRate=Math.Max(peakRate,r.PerHour);
+            peakLifetime=Math.Max(peakLifetime,r.LifetimeRate);
+        }
+        activeRateText=activeRate.ToString("0.00");
+        rows=byTime ? rows.OrderByDescending(r=>r.Time).ThenByDescending(r=>r.Percent).ToList()
+                    : rows.OrderByDescending(r=>r.Percent).ThenByDescending(r=>r.Cost).ThenByDescending(r=>r.Time).ToList();
+        offset=Math.Max(0,Math.Min(offset,rows.Count-visible));
+        if (scroll.Value>Math.Max(0,rows.Count-visible)) scroll.Set(offset,true);
+        if (hover>=10 && !scroll.Moving) CheckPointer();
+        if (Visible) Invalidate();
+    }
+
+    void ClearFeedback()
+    {
+        feedback.Stop(); pressed=hover=-1;
+        glow.Set(0,true); rowLight.Set(0,true);
+        tab.Set(byTime?1:0,true); scroll.Set(offset,true);
+        tip.Hide(this);
+    }
+    void StepFeedback()
+    {
+        bool wasScrolling=scroll.Moving;
+        bool content=wasScrolling || rowTop.Moving || rowLight.Moving || tab.Moving;
+        if (glow.Moving) Invalidate(new Rectangle(P(barLeft-1),P(6),P(130),P(35)));
+        glow.Step(); rowTop.Step(); rowLight.Step(); tab.Step(); scroll.Step();
+        if (content) Invalidate(new Rectangle(0,P(50),Width,Height-P(50)));
+        if (wasScrolling && !scroll.Moving) CheckPointer();
+        if (!glow.Moving && !rowTop.Moving && !rowLight.Moving && !tab.Moving && !scroll.Moving) feedback.Stop();
+    }
+
+    System.Drawing.Drawing2D.GraphicsPath Round(float x,float y,float w,float h,float radius)
+    {
+        var path=new System.Drawing.Drawing2D.GraphicsPath();
+        float d=radius*2*scale;
+        path.AddArc(x*scale,y*scale,d,d,180,90);
+        path.AddArc((x+w)*scale-d,y*scale,d,d,270,90);
+        path.AddArc((x+w)*scale-d,(y+h)*scale-d,d,d,0,90);
+        path.AddArc(x*scale,(y+h)*scale-d,d,d,90,90);
+        path.CloseFigure();
+        return path;
+    }
+    void Fill(Graphics g,Color color,float x,float y,float w,float h,float r)
+    {
+        using (var path=Round(x,y,w,h,r))
+        using (var brush=new SolidBrush(color)) g.FillPath(brush,path);
+    }
+    void Label(Graphics g,string text,Font font,Color color,int x,int y,int w,int h,TextFormatFlags align=TextFormatFlags.Left)
+    {
+        TextRenderer.DrawText(g,text,font,new Rectangle(P(x),P(y),P(w),P(h)),color,
+            TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|
+            TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix|TextFormatFlags.PreserveGraphicsClipping|align);
+    }
+    void MetricCell(Graphics g,string text,int left,int y,int width,double fraction,Color color)
+    {
+        int x=left+4, w=width-12;
+        if (fraction>0) {
+            float length=Math.Max(1f/scale,(float)(w*fraction));
+            Fill(g,Color.FromArgb(232,237,243),x,y+25,w,3,1.5f);
+            Fill(g,color,x,y+25,length,3,Math.Min(1.5f,length/2));
+        }
+        int space=width-8;
+        bool compact=text.Length>=8 && TextRenderer.MeasureText(g,text,number,Size.Empty,
+            TextFormatFlags.NoPadding|TextFormatFlags.SingleLine).Width>P(space);
+        Label(g,text,compact?compactNumber:number,ink,left,y,space,Step,TextFormatFlags.Right);
+    }
+    static DateTime Local(double stamp) { return Meter.Epoch.AddSeconds(stamp).ToLocalTime(); }
+    static string ShortName(string name)
+    {
+        int p=name.IndexOf(" | ",StringComparison.Ordinal);
+        return (p==4 && name.Take(4).All(Char.IsDigit) ? name.Substring(7) : name).Replace(" | "," · ");
+    }
+    string Share(Row r,bool thisWeek=false,string unit="%")
+    {
+        double percent=thisWeek ? r.ThisWeek : r.Percent;
+        if (percent>=.01) return percent.ToString("0.00")+unit;
+        if (percent>0) return "<0.01"+unit;
+        if (reset==0 || r.Tokens==0) return "—";
+        return "<1.00"+unit;
+    }
+    string Rate(Row r,bool lifetime=false,string unit="%/h")
+    {
+        if (lifetime ? r.TotalSeconds<=0 || r.Percent<=0 : reset==0 || used==0 || r.Tokens==0) return "—";
+        double rate=lifetime?r.LifetimeRate:r.PerHour;
+        return (rate>0 && rate<.01 ? "<0.01" : rate.ToString("0.00"))+unit;
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g=e.Graphics;
+        g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using (var frame=Round(.5f,.5f,widthDip-1,Start+visible*Step+9,12))
+        using (var pen=new Pen(edge,Math.Max(1,scale))) g.DrawPath(pen,frame);
+        g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+        g.DrawImage(mark,new Rectangle(P(15),P(12),P(22),P(22)));
+        Label(g,"本周已用",title,ink,45,8,60,30);
+        Label(g,reset==0?"—":used.ToString("0.#")+"%",value,ink,106,7,65,31);
+        int live=rows.Count(r=>r.Active);
+        if (live>0) {
+            bool full=widthDip>=396;
+            int left=full?181:barLeft-37;
+            Fill(g,green,left,20,6,6,3);
+            Label(g,full?live+" 个运行中":live.ToString(),small,muted,left+12,9,full?72:25,28);
+        }
+        int center=barLeft+(lastButton==6?16:lastButton==7?48:lastButton==1?80:112);
+        if (glow.Value>0) {
+            bool down=pressed==lastButton && hover==pressed;
+            int inset=down?2:0;
+            var tint=lastButton==2 ? Color.MistyRose : down ? edge : Color.FromArgb(232,237,243);
+            Fill(g,Color.FromArgb((int)(255*glow.Value),tint),center-14+inset,9+inset,28-2*inset,28-2*inset,5);
+        }
+        using (var pen=new Pen(muted,Math.Max(1,scale*1.3f))) {
+            for (int i=-1;i<=1;i++) Fill(g,muted,barLeft+14.7f+i*5,21.7f,2.6f,2.6f,1.3f);
+            if (!capturing) {
+                g.DrawEllipse(pen,P(barLeft+42),P(17),P(12),P(12));
+                Fill(g,muted,barLeft+46,21,4,4,2);
+            }
+            g.DrawLine(pen,P(barLeft+75),P(23),P(barLeft+86),P(23));
+            g.DrawLine(pen,P(barLeft+107),P(18),P(barLeft+117),P(28));
+            g.DrawLine(pen,P(barLeft+117),P(18),P(barLeft+107),P(28));
+        }
+        Fill(g,edge,16,46,widthDip-32,2,1);
+        if (used>0) Fill(g,accent,16,46,Math.Max(2,(float)used*(widthDip-32)/100),2,1);
+        if (e.ClipRectangle.Bottom<P(50)) return;
+        using (var p=new Pen(edge,scale)) {
+            int bottom=Start+visible*Step+10;
+            for(int j=10;j<=14;j+=4) g.DrawLine(p,P(widthDip-j),P(bottom-6),P(widthDip-6),P(bottom-j));
+        }
+        Label(g,"用量",body,hover==3?accent:byTime?muted:ink,16,52,34,30);
+        Label(g,"时间",body,hover==4?accent:byTime?ink:muted,68,52,34,30);
+        float slide=tab.Value;
+        int arrow=slide<.5f?49:101;
+        int rise=(int)(Math.Min(slide,1-slide)*10);
+        using (var pen=new Pen(Color.FromArgb((int)(255*Math.Abs(1-2*slide)),accent),Math.Max(1,scale*1.3f))) {
+            g.DrawLine(pen,P(arrow),P(63+rise),P(arrow),P(72+rise));
+            g.DrawLine(pen,P(arrow-3),P(69+rise),P(arrow),P(72+rise));
+            g.DrawLine(pen,P(arrow+3),P(69+rise),P(arrow),P(72+rise));
+        }
+        Divider(g,shareLeft,16);
+        Divider(g,rateLeft,32);
+        Divider(g,lifetimeLeft,128);
+        Label(g,"周占比 (%)",small,muted,shareLeft+4,52,shareWidth-12,30,TextFormatFlags.Right);
+        Label(g,"近期均速 (%/h)",small,muted,rateLeft+4,51,rateWidth-12,17,TextFormatFlags.Right);
+        string total=reset!=0 && !note.StartsWith("暂时") ? activeRateText : "—";
+        Label(g,"合计 "+total,compactNumber,Color.FromArgb(19,116,106),rateLeft+4,67,rateWidth-12,16,TextFormatFlags.Right);
+        Label(g,"累计均速 (%/h)",small,muted,lifetimeLeft+4,52,lifetimeWidth-12,30,TextFormatFlags.Right);
+        using (var line=new Pen(Color.FromArgb(232,235,239))) g.DrawLine(line,P(16),P(85),P(widthDip-16),P(85));
+        if (note!="") {
+            Label(g,note,body,muted,10,Start,widthDip-20,34,TextFormatFlags.HorizontalCenter);
+            return;
+        }
+        g.SetClip(new Rectangle(0,P(Start),Width,P(Step*visible)),System.Drawing.Drawing2D.CombineMode.Intersect);
+        if (rowLight.Value>0) Fill(g,Color.FromArgb((int)(255*rowLight.Value),faint),
+            9,Start+Step*rowTop.Value+1,widthDip-18,Step-2,6);
+        for (int i=(int)scroll.Value;i<visible+scroll.Value && i<rows.Count;i++) {
+            var r=rows[i]; int y=Start+(int)Math.Round(Step*(i-scroll.Value));
+            if (r.Active) Fill(g,green,16,y+13,6,6,3);
+            int x=29;
+            if (slide>.83f) {
+                DateTime local=Local(r.Time);
+                int fade=(int)(Math.Min(1,(1-slide)*6)*128);
+                var tone=Color.FromArgb(muted.R+fade,muted.G+fade,muted.B+fade);
+                Label(g,local.ToString(local.Date==DateTime.Today ? "HH:mm" : "MM/dd"),small,tone,x,y,43,Step);
+            }
+            x+=(int)Math.Round(45*slide);
+            Label(g,ShortName(r.Name),body,ink,x,y,shareLeft-x-6,Step);
+            MetricCell(g,Share(r,unit:""),shareLeft,y,shareWidth,Math.Min(1,r.Percent/100),Color.FromArgb(80,137,223));
+            double relativeRate=peakRate>0 ? r.PerHour/peakRate : 0;
+            MetricCell(g,Rate(r,unit:""),rateLeft,y,rateWidth,relativeRate,Color.FromArgb(37,156,147));
+            double relativeLifetime=peakLifetime>0 ? r.LifetimeRate/peakLifetime : 0;
+            MetricCell(g,Rate(r,true,""),lifetimeLeft,y,lifetimeWidth,relativeLifetime,Color.FromArgb(115,130,156));
+        }
+        if (rows.Count>visible) {
+            bool hot=grip==64 || dragging==64;
+            Fill(g,hot?muted:Color.FromArgb(190,197,207),widthDip-(hot?12:11),ThumbTop,hot?5:3,ThumbHeight,1.5f);
+        }
+    }
+    void Divider(Graphics g,int x,int code)
+    {
+        bool hot=dragging==code || grip==code;
+        using (var p=new Pen(hot?accent:edge,hot?2*scale:scale))
+            g.DrawLine(p,P(x),P(hot?56:60),P(x),P(hot?80:75));
+    }
+
+    int Hit(Point pt)
+    {
+        float x=pt.X/scale, y=pt.Y/scale;
+        if (y<51) {
+            x-=barLeft;
+            if (y<7 || y>39 || x<0 || x>128) return 0;
+            return x<32 ? 6 : x<64 ? 7 : x<96 ? 1 : 2;
+        }
+        if (y>=52 && y<=84 && x>=10 && x<=120) return x<61?3:4;
+        if (y>=Start && y<Start+visible*Step && note=="") {
+            int i=(int)((y-Start)/Step);
+            if (i+offset<rows.Count) return i+10;
+        }
+        return 5;
+    }
+
+    // 1、2、4、8 对应四条边，16、32、128 对应列分隔线，64 对应滚动条。
+    int GripAt(Point p)
+    {
+        if (!ClientRectangle.Contains(p)) return 0;
+        int dx=Math.Min(p.X,Width-p.X), dy=Math.Min(p.Y,Height-p.Y);
+        if (rows.Count>visible && note=="" && p.X>=Width-P(14) && p.X<Width-P(5)
+            && p.Y>=P(Start) && p.Y<P(Start+Step*visible)) return 64;
+        int band=dx<=P(13) && dy<=P(13) ? P(13) : P(5);
+        int edges=(dx<=band ? p.X<Width/2 ? 1:2 : 0) | (dy<=band ? p.Y<Height/2 ? 4:8 : 0);
+        if (edges!=0) return edges;
+        if (p.Y>=P(52) && p.Y<=P(84)) {
+            if (Math.Abs(p.X-P(shareLeft))<=P(6)) return 16;
+            if (Math.Abs(p.X-P(rateLeft))<=P(6)) return 32;
+            if (Math.Abs(p.X-P(lifetimeLeft))<=P(6)) return 128;
+        }
+        return 0;
+    }
+    void DragTo(Point p)
+    {
+        if (dragging==64) {
+            float y=(p.Y-startBounds.Top)/scale-Start-thumbGrab;
+            double fraction=Math.Max(0,Math.Min(1,y/(Step*visible-ThumbHeight)));
+            int next=(int)Math.Round(fraction*(rows.Count-visible));
+            if (next!=offset) { offset=next; scroll.Set(offset,true); Invalidate(); }
+            return;
+        }
+        int dx=(int)Math.Round((p.X-dragOrigin.X)/scale);
+        if (dragging>=16) {
+            int limit=widthDip-MinName-8;
+            if (dragging==16) shareWidth=Math.Max(MinShare,Math.Min(startShare-dx,limit-rateWidth-lifetimeWidth));
+            else if (dragging==32) rateWidth=Math.Max(MinRate,Math.Min(startRate-dx,limit-shareWidth-lifetimeWidth));
+            else lifetimeWidth=Math.Max(MinRate,Math.Min(startLifetime-dx,limit-shareWidth-rateWidth));
+            Invalidate(new Rectangle(0,P(50),Width,Height-P(50)));
+            return;
+        }
+        int width=widthDip, count=visible;
+        if ((dragging&3)!=0) {
+            bool left=(dragging&1)!=0;
+            int room=left?startBounds.Right-workArea.Left:workArea.Right-startBounds.Left;
+            width=Math.Max(MinPanel,Math.Min((int)(room/scale),startWidth+(left?-dx:dx)));
+        }
+        if ((dragging&12)!=0) {
+            bool top=(dragging&4)!=0;
+            int room=top?startBounds.Bottom-workArea.Top:workArea.Bottom-startBounds.Top;
+            int fit=((int)(room/scale)-Start-10)/Step;
+            int delta=(int)Math.Round((p.Y-dragOrigin.Y)/(Step*scale));
+            count=Math.Max(1,Math.Min(Math.Min(fit,rows.Count),startRows+(top?-delta:delta)));
+        }
+        if (width==widthDip && count==visible) return;
+        FitColumns(width,startShare,startRate,startLifetime);
+        if (count!=visible) maxRows=count;
+        offset=Math.Min(offset,Math.Max(0,rows.Count-count));
+        scroll.Set(offset,true);
+        ResizeRows(count);
+        Invalidate();
+    }
+
+    static bool IsButton(int hit) { return hit>=1 && hit<=7 && hit!=5; }
+    void CheckPointer()
+    {
+        var p=PointToClient(Cursor.Position);
+        if (Visible) Track(p,true);
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (dragging!=0) { DragTo(PointToScreen(e.Location)); return; }
+        if (!switching) Track(e.Location,false);
+    }
+    void Track(Point p,bool refresh)
+    {
+        int next=pressed<0 ? GripAt(p) : 0;
+        if (grip!=next) {
+            if (grip==64 || next==64) Invalidate(new Rectangle(Width-P(15),P(Start),P(15),Height-P(Start)));
+            else if (grip>=16 || next>=16) Invalidate(new Rectangle(0,P(52),Width,P(32)));
+            grip=next; refresh=true;
+        }
+        HoverAt(grip==0 && ClientRectangle.Contains(p)?Hit(p):-1,refresh);
+        if (grip!=0) Cursor=grip==64 ? Cursors.Hand : grip==5 || grip==10 ? Cursors.SizeNWSE :
+            grip==6 || grip==9 ? Cursors.SizeNESW : grip==4 || grip==8 ? Cursors.SizeNS : Cursors.SizeWE;
+    }
+    void HoverAt(int hit,bool refresh)
+    {
+        if (scroll.Moving && hit>=10) return;
+        if (hit!=hover) {
+            if (hit==3 || hit==4 || hover==3 || hover==4) Invalidate(new Rectangle(P(10),P(52),P(110),P(32)));
+            bool button=IsButton(hit) && hit!=3 && hit!=4;
+            if (button && hit!=lastButton) { lastButton=hit; glow.Set(0,true); }
+            glow.Set(button ? 1:0);
+            if (hit>=10) rowTop.Set(hit-10,rowLight.Value==0 || Math.Abs(rowTop.Value-hit+10)>2);
+            rowLight.Set(hit>=10?1:0);
+            hover=hit;
+            if (glow.Moving || rowTop.Moving || rowLight.Moving) feedback.Start();
+        } else if (!refresh) return;
+        Cursor=IsButton(hit) ? Cursors.Hand : Cursors.Default;
+        string text="";
+        if (hit==0 && reset!=0) text=Local(reset).ToString("M 月 d 日 HH:mm")+" 重置 · 拖动可移动";
+        if (hit==3) text="按对话跨周累计消耗从高到低";
+        if (hit==4) text="按最近活动时间排序";
+        if (hit==1) text=!tray.Visible ? "最小化到任务栏" : ballOnMinimize.Checked ? "最小化到托盘并显示悬浮球" : "最小化到系统托盘";
+        if (hit==2) text=tray.Visible?"关闭到系统托盘":"退出";
+        if (hit==6) text="菜单";
+        if (hit==7) text="切换为悬浮球";
+        if (hit==5) text="周占比逐周估算后累加，蓝条满格为一周额度。\n近期均速取本周最近 10 分钟的加权用量。\n累计均速按跨周实际运行时长计算，并行时段只计一次。\n两列均速的满格分别代表各自的最高值。";
+        if (hit>=10) {
+            var r=rows[offset+hit-10];
+            var span=TimeSpan.FromSeconds(r.Seconds);
+            var total=TimeSpan.FromSeconds(r.TotalSeconds);
+            text=r.Name+"\n"+Local(r.Time).ToString("MM-dd HH:mm")+(r.Active?"  ·  运行中":"")+
+                 "  ·  本周 "+r.Tokens.ToString("N0")+" token\n"+
+                 "累计周占比 "+Share(r)+"  ·  本周 "+Share(r,true)+"\n"+
+                 String.Format("本周运行 {0}:{1:00}:{2:00}  ·  近 10 分钟均速 {3}\n",
+                    (int)span.TotalHours,span.Minutes,span.Seconds,Rate(r))+
+                 String.Format("累计运行 {0}:{1:00}:{2:00}  ·  累计均速 {3}",
+                    (int)total.TotalHours,total.Minutes,total.Seconds,Rate(r,true));
+        }
+        if (grip==16 || grip==32 || grip==128) text="拖动调整列宽";
+        if (tip.GetToolTip(this)!=text) tip.SetToolTip(this,text);
+    }
+    protected override void OnMouseLeave(EventArgs e) { if (dragging==0) Track(new Point(-1,-1),false); }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button!=MouseButtons.Left || switching) return;
+        int handle=GripAt(e.Location);
+        if (handle!=0) {
+            ClearFeedback();
+            dragging=grip=handle; startBounds=Bounds; workArea=Screen.FromControl(this).WorkingArea;
+            startWidth=widthDip; startRows=visible; startShare=shareWidth; startRate=rateWidth; startLifetime=lifetimeWidth;
+            dragOrigin=PointToScreen(e.Location); Capture=true;
+            if (handle==64) {
+                thumbGrab=e.Y/scale-ThumbTop;
+                if (thumbGrab<0 || thumbGrab>ThumbHeight) { thumbGrab=ThumbHeight/2; DragTo(dragOrigin); }
+            }
+            return;
+        }
+        int hit=Hit(e.Location);
+        if (hit==0) { ReleaseCapture(); SendMessage(Handle,0xA1,(IntPtr)2,IntPtr.Zero); return; }
+        if (!IsButton(hit)) return;
+        Capture=true; pressed=hit; HoverAt(hit,false);
+        if (hit==lastButton) glow.Set(1,true);
+        Invalidate(new Rectangle(P(barLeft-1),P(6),P(130),P(35)));
+    }
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && dragging!=0) {
+            dragging=0; CheckPointer(); Invalidate();
+        }
+        if (!Capture && pressed!=-1) {
+            pressed=-1;
+            Invalidate(new Rectangle(P(barLeft-1),P(6),P(130),P(35)));
+        }
+    }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button!=MouseButtons.Left) return;
+        if (dragging!=0) { Capture=false; return; }
+        if (pressed<0) return;
+        int hit=pressed;
+        Capture=false;
+        if (switching || !ClientRectangle.Contains(e.Location) || Hit(e.Location)!=hit) return;
+        if (hit==6) menu.Show(this,new Point(P(barLeft-1),P(38)));
+        if (hit==7) ToBall();
+        if (hit==1) MinimizePanel();
+        if (hit==2) Close();
+        if (hit==3 || hit==4) {
+            byTime=hit==4; offset=0;
+            tab.Set(byTime?1:0); scroll.Set(0,true);
+            SortRows(); feedback.Start();
+        }
+    }
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        if (switching || dragging!=0 || rows.Count<=visible) return;
+        int next=Math.Max(0,Math.Min(rows.Count-visible,offset-Math.Sign(e.Delta)*2));
+        if (next==offset) return;
+        offset=next; scroll.Set(offset); rowLight.Set(0,true);
+        hover=-1; tip.Hide(this); feedback.Start();
+    }
+}
