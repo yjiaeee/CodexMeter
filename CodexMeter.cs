@@ -243,7 +243,7 @@ class Meter
     readonly byte[] buffer = new byte[131072];
     const int ActiveLimit=1800; // 长时间无更新的异常退出会话不再显示为运行中。
     const int RateSeconds=600; // 近期消耗的平滑窗口，单位为秒。
-    const int SingleWindow=5*86400; // 单对话均速的滚动窗口，单位为秒。
+    const int SingleWindow=5*86400; // 单任务均速的滚动窗口，单位为秒。
     const int TrendSeconds=1800; // 可用时长预测的长期窗口，单位为秒。
     const double NewWeight=.2; // 每分钟新样本在指数平滑中的权重。
     public const double LowBalance=10; // 低于该剩余百分比时只参考运行中对话。
@@ -651,23 +651,22 @@ static class QuotaLabel
         return percent.ToString(estimated?"0.00":"0.##",CultureInfo.InvariantCulture)+"%";
     }
 
-    // 分开绘制整数、小数和百分号，仅给估算的小数部分着灰色。
-    public static void Draw(Graphics g,string text,Font font,Font small,Brush normal,Brush fraction,float x,float y,bool center=false)
+    static float Ascent(Font font)
     {
+        var family=font.FontFamily;
+        return font.Size*family.GetCellAscent(font.Style)/family.GetEmHeight(font.Style);
+    }
+
+    public static void Draw(Graphics g,string text,Font major,Font minor,Brush normal,Brush muted,float x,float baseline,bool center=false)
+    {
+        int split=text.IndexOf('.');
+        if (split<0) split=text.Length-1;
+        string whole=text.Substring(0,split),suffix=text.Substring(split);
         using (var fmt=StringFormat.GenericTypographic) {
-            fmt.LineAlignment=StringAlignment.Center;
-            int dot=text.IndexOf('.');
-            if (dot<0 || small==null) {
-                g.DrawString(text,font,normal,x,y,fmt);
-                return;
-            }
-            string whole=text.Substring(0,dot),part=text.Substring(dot,text.Length-dot-1);
-            float a=g.MeasureString(whole,font,PointF.Empty,fmt).Width;
-            float b=g.MeasureString(part,small,PointF.Empty,fmt).Width;
-            if (center) x-=(a+b+g.MeasureString("%",font,PointF.Empty,fmt).Width)/2;
-            g.DrawString(whole,font,normal,x,y,fmt);
-            g.DrawString(part,small,fraction,x+a,y+(font.Size-small.Size)*.38f,fmt);
-            g.DrawString("%",font,normal,x+a+b,y,fmt);
+            float width=g.MeasureString(whole,major,PointF.Empty,fmt).Width;
+            if (center) x-=(width+g.MeasureString(suffix,minor,PointF.Empty,fmt).Width)/2;
+            g.DrawString(whole,major,normal,x,baseline-Ascent(major),fmt);
+            g.DrawString(suffix,minor,muted,x+width,baseline-Ascent(minor),fmt);
         }
     }
 }
@@ -682,25 +681,49 @@ sealed class UsageBall : LayerWindow
     bool dragged;
     Glide focus;
     double remaining=-2,rate=-1;
-    bool showPercent=true, animateWaves=true,estimated;
+    bool showPercent=true, showRate=true, animateWaves=true,estimated;
     readonly Timer motion=new Timer { Interval=80 };
     readonly System.Drawing.Drawing2D.GraphicsPath disk=new System.Drawing.Drawing2D.GraphicsPath();
-    readonly PointF[] wave=new PointF[27];
-    readonly SolidBrush[] water={ new SolidBrush(Color.FromArgb(4,16,27)), new SolidBrush(Color.FromArgb(73,111,137)),
-        new SolidBrush(Color.FromArgb(44,82,110)), new SolidBrush(Color.FromArgb(21,55,82)) };
-    Bitmap face;
+    const int Samples=25;
+    const double NominalRate=20;
+    static readonly Color[] palette={
+        Color.FromArgb(18,55,84),Color.FromArgb(24,80,121),
+        Color.FromArgb(123,59,99),Color.FromArgb(173,36,48)
+    };
+    readonly PointF[] wave=new PointF[Samples+2];
+    readonly PointF[] basis=new PointF[3*Samples];
+    double waveLevel,waveSpeed,phase;
+    long lastFrame;
+    readonly SolidBrush[] water={ new SolidBrush(Color.FromArgb(4,16,27)), new SolidBrush(Color.Empty),
+        new SolidBrush(Color.Empty), new SolidBrush(Color.Empty) };
+    Bitmap face,overlay;
+    float overlayFocus;
 
     public UsageBall(float dpi,Action expand) : base(new Size((int)Math.Round(Diameter*dpi),(int)Math.Round(Diameter*dpi)))
     {
         scale=Width/52f; open=expand;
         Cursor=LayerWindow.LinkCursor;
-        face=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        AllocateLayers();
         disk.AddEllipse(4,4,44,44);
-        wave[25]=new PointF(48,48); wave[26]=new PointF(4,48);
+        // sin(x + φ) = sin(x) cos(φ) + cos(x) sin(φ)，各采样点的空间分量保持不变。
+        for (int i=0;i<Samples;i++) {
+            wave[i].X=4+44*i/(Samples-1f);
+            for (int k=0;k<3;k++) {
+                double angle=i*(.22+.04*k)+k*2.1;
+                basis[k*Samples+i]=new PointF((float)(2.2*Math.Sin(angle)),(float)(2.2*Math.Cos(angle)));
+            }
+        }
+        wave[Samples]=new PointF(48,48); wave[Samples+1]=new PointF(4,48);
         motion.Tick+=delegate {
             if (focus.Moving) { focus.Step(); Schedule(); }
             Render();
         };
+    }
+
+    void AllocateLayers()
+    {
+        face=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        overlay=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
     }
 
     public void ResizeBall(float factor,Rectangle anchor)
@@ -713,8 +736,8 @@ sealed class UsageBall : LayerWindow
         if (canvas.Width!=side) {
             ResizeSurface(new Size(side,side));
             scale=side/52f;
-            face.Dispose();
-            face=new Bitmap(side,side,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            face.Dispose(); overlay.Dispose();
+            AllocateLayers();
             MakeFace();
         }
         MoveTo(pos);
@@ -738,9 +761,11 @@ sealed class UsageBall : LayerWindow
         return rate.ToString(rate<10 ? "0.##" : rate<100 ? "0.#" : "0");
     }
 
-    public void SetDisplay(bool percent,bool waves)
+    public void SetDisplay(bool percent,bool displayRate,bool waves)
     {
         showPercent=percent;
+        showRate=displayRate;
+        if (animateWaves!=waves) lastFrame=0;
         animateWaves=waves;
         MakeFace();
         Render();
@@ -749,8 +774,10 @@ sealed class UsageBall : LayerWindow
 
     void MakeFace()
     {
+        overlayFocus=float.NaN;
         using (var g=Graphics.FromImage(face)) {
             g.Clear(Color.Transparent);
+            if (!showPercent && !showRate) return;
             g.ScaleTransform(scale,scale);
             g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             string primary=showPercent ? (remaining<0 ? "—" : QuotaLabel.Text(remaining,estimated)) : RateText(rate);
@@ -760,19 +787,21 @@ sealed class UsageBall : LayerWindow
             using(var unit=new Font("Segoe UI Semibold",secondary.Length<=6?9:8.5f,GraphicsUnit.Pixel))
             using(var fmt=new StringFormat { Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center })
             using(var shadow=new SolidBrush(Color.FromArgb(155,0,10,25))) {
-                float y=rate<0?26:21;
+                float y=!showRate || rate<0?26:20;
                 if (showPercent || rate!=0) {
-                    if (showPercent && estimated) {
-                        using(var grey=new SolidBrush(Color.FromArgb(190,199,210)))
-                        using(var part=new Font("Segoe UI Semibold",digits.Size*.73f,GraphicsUnit.Pixel)) {
-                            QuotaLabel.Draw(g,primary,digits,part,shadow,shadow,26,y+1,true);
-                            QuotaLabel.Draw(g,primary,digits,part,Brushes.White,grey,26,y,true);
+                    if (showPercent && remaining>=0) {
+                        using(var grey=new SolidBrush(Color.FromArgb(218,227,237)))
+                        using(var part=new Font("Segoe UI Semibold",digits.Size*.77f,GraphicsUnit.Pixel)) {
+                            float baseline=y+digits.Size*.35f;
+                            QuotaLabel.Draw(g,primary,digits,part,shadow,shadow,26,baseline+1,true);
+                            QuotaLabel.Draw(g,primary,digits,part,Brushes.White,grey,26,baseline,true);
                         }
                     } else {
                         g.DrawString(primary,digits,shadow,new PointF(26,y+1),fmt);
                         g.DrawString(primary,digits,Brushes.White,new PointF(26,y),fmt);
                     }
                 }
+                if (!showRate) return;
                 if (rate>0) {
                     g.DrawString(secondary,unit,shadow,new PointF(26,34.5f),fmt);
                     g.DrawString(secondary,unit,Brushes.White,new PointF(26,33.5f),fmt);
@@ -786,46 +815,94 @@ sealed class UsageBall : LayerWindow
         }
     }
 
+    static Color Mix(Color a,Color b,double t)
+    {
+        return Color.FromArgb((int)Math.Round(a.R+(b.R-a.R)*t),
+            (int)Math.Round(a.G+(b.G-a.G)*t),(int)Math.Round(a.B+(b.B-a.B)*t));
+    }
+
+    void SetWaveRate(double speed)
+    {
+        if (speed<=0 || rate<=0) lastFrame=0;
+        if (speed<=0) return;
+        double t=Math.Min(1,speed/NominalRate);
+        // 20%/h 以内线性映射，超出后水位和波速分别渐近于 96% 和 2.35 倍。
+        double extra=speed>NominalRate?1-Math.Exp(-(speed-NominalRate)/6):0;
+        waveLevel=46-40*(.9*t+.06*extra);
+        waveSpeed=.4+1.6*t+.35*extra;
+        double pos=t*(palette.Length-1);
+        int index=Math.Min((int)pos,palette.Length-2);
+        Color baseColor=Mix(palette[index],palette[index+1],pos-index);
+        water[1].Color=Mix(baseColor,Color.FromArgb(255,230,208),.24);
+        water[2].Color=Mix(baseColor,Color.FromArgb(255,198,177),.11);
+        water[3].Color=baseColor;
+    }
+
+    void DrawWaves()
+    {
+        if (animateWaves) {
+            long now=System.Diagnostics.Stopwatch.GetTimestamp();
+            if (lastFrame!=0) {
+                double dt=(now-lastFrame)/(double)System.Diagnostics.Stopwatch.Frequency;
+                phase=(phase+dt*waveSpeed*2*Math.PI)%(200*Math.PI);
+            }
+            lastFrame=now;
+        }
+        drawing.SetClip(disk);
+        for (int k=0;k<3;k++) {
+            double angle=phase*(k==0?.24:k==1?-.31:.38);
+            float sin=(float)Math.Sin(angle),cos=(float)Math.Cos(angle);
+            float level=(float)waveLevel+2.15f*k;
+            for (int i=0;i<Samples;i++) {
+                var p=basis[k*Samples+i];
+                wave[i].Y=Math.Min(48,level+p.X*cos+p.Y*sin);
+            }
+            drawing.FillPolygon(water[k+1],wave);
+        }
+        drawing.ResetClip();
+    }
+
+    void MakeOverlay()
+    {
+        overlayFocus=focus.Value;
+        using (var g=Graphics.FromImage(overlay)) {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.ScaleTransform(scale,scale);
+            float f=focus.Value, r=22.25f+f*(f<0?1.3f:.65f);
+            using (var ring=new Pen(Color.FromArgb(38,51,62),3.5f+f*.7f)) {
+                g.DrawEllipse(ring,26-r,26-r,2*r,2*r);
+                ring.StartCap=ring.EndCap=System.Drawing.Drawing2D.LineCap.Round;
+                int light=(int)(f*42);
+                ring.Color=Color.FromArgb(151+light,164+light,171+light);
+                if (remaining>=100) g.DrawEllipse(ring,26-r,26-r,2*r,2*r);
+                else if (remaining>0) g.DrawArc(ring,26-r,26-r,2*r,2*r,-90,(float)(remaining*3.6));
+            }
+            g.ResetTransform();
+            g.DrawImageUnscaled(face,0,0);
+        }
+    }
+
     void Render()
     {
         if (remaining==-2 || IsDisposed || Disposing) return;
+        if (overlayFocus!=focus.Value) MakeOverlay();
         drawing.Clear(Color.Transparent);
         drawing.ScaleTransform(scale,scale);
         drawing.FillEllipse(water[0],4,4,44,44);
-        if (rate>0) {
-            // 10%/h 对应半高，平方根压缩量程，使低速和高速仍可区分。
-            drawing.SetClip(disk);
-            double level=46-40/(1+Math.Sqrt(10/rate));
-            double phase=animateWaves ? System.Diagnostics.Stopwatch.GetTimestamp()*(2*Math.PI/System.Diagnostics.Stopwatch.Frequency) : 0;
-            for (int k=0;k<3;k++) {
-                double shift=phase*(k==0?.24:k==1?-.31:.38)+k*2.1;
-                for (int i=0;i<=24;i++) {
-                    double y=level+(k-1)*2.4+2.2*Math.Sin(i*(.22+.04*k)+shift);
-                    wave[i]=new PointF(4+44*i/24f,(float)Math.Max(4,Math.Min(48,y)));
-                }
-                drawing.FillPolygon(water[k+1],wave);
-            }
-            drawing.ResetClip();
-        }
-        float f=focus.Value, r=22.25f+f*(f<0?1.3f:.65f);
-        using (var ring=new Pen(Color.FromArgb(38,51,62),3.5f+f*.7f)) {
-            drawing.DrawEllipse(ring,26-r,26-r,2*r,2*r);
-            ring.StartCap=ring.EndCap=System.Drawing.Drawing2D.LineCap.Round;
-            int light=(int)(f*42);
-            ring.Color=Color.FromArgb(151+light,164+light,171+light);
-            if (remaining>=100) drawing.DrawEllipse(ring,26-r,26-r,2*r,2*r);
-            else if (remaining>0) drawing.DrawArc(ring,26-r,26-r,2*r,2*r,-90,(float)(remaining*3.6));
-        }
+        if (rate>0) DrawWaves();
         drawing.ResetTransform();
-        drawing.DrawImageUnscaled(face,0,0);
+        drawing.DrawImageUnscaled(overlay,0,0);
         if (Visible) Present();
     }
 
     public void RefreshValue(double left,double speed,bool estimate=false)
     {
         if (left==remaining && rate==speed && estimated==estimate) return;
+        bool refreshFace=left!=remaining || estimated!=estimate || showRate;
+        if (speed!=rate) SetWaveRate(speed);
         remaining=left; rate=speed; estimated=estimate;
-        MakeFace();
+        if (refreshFace) MakeFace();
         Render();
         Schedule();
     }
@@ -848,14 +925,14 @@ sealed class UsageBall : LayerWindow
     {
         base.OnVisibleChanged(e);
         if (Disposing || IsDisposed) return;
-        if (!Visible) focus.Set(0,true);
+        if (!Visible) { focus.Set(0,true); lastFrame=0; }
         Schedule();
         if (Visible) Render();
     }
     protected override void Dispose(bool disposing)
     {
         if (disposing && !IsDisposed) {
-            motion.Dispose(); disk.Dispose(); face.Dispose();
+            motion.Dispose(); disk.Dispose(); face.Dispose(); overlay.Dispose();
             foreach (var brush in water) brush.Dispose();
         }
         base.Dispose(disposing);
@@ -902,17 +979,23 @@ sealed class UsageBall : LayerWindow
 class FloatingWindow : Form
 {
     const string Caption="Codex 周额度";
+    const string Forecast="预计可用",CurrentEstimate="维持当前速度",SingleEstimate="运行单个任务";
+    const string LiveRate="实时均速",RateTotal=LiveRate+"合计";
     const string Preferences=@"HKEY_CURRENT_USER\Software\CodexMeter";
     const int RestoreMessage=0x8001;
-    const int Start=88, Step=32, MinName=148, MinShare=74, MinRate=96;
+    const int DefaultWidth=552, HeaderCenter=29, UsageBar=HeaderCenter*2;
+    const int ColumnTop=UsageBar+2, ColumnCenter=ColumnTop+22, Start=ColumnTop+46;
+    const int Step=38, MinName=148, MinShare=74, MinRate=96;
     const int MinPanel=MinName+MinShare+2*MinRate+8;
-    int widthDip=492, preferredWidth=492, maxRows=8, screenRows=8, shareWidth=76, rateWidth=98, lifetimeWidth=98;
+    int widthDip=DefaultWidth, preferredWidth=DefaultWidth, maxRows=8, screenRows=8, shareWidth=88, rateWidth=112, lifetimeWidth=112;
     int VisibleCount { get { return Math.Max(1,Math.Min(Math.Min(maxRows,screenRows),rows.Count)); } }
     int lifetimeLeft { get { return widthDip-8-lifetimeWidth; } }
     int rateLeft { get { return lifetimeLeft-rateWidth; } }
     int shareLeft { get { return rateLeft-shareWidth; } }
     int barLeft { get { return widthDip-137; } }
-    int sortLeft { get { return shareLeft-72; } }
+    bool compactNameHeader { get { return shareLeft<180; } }
+    int sortWidth { get { return compactNameHeader ? 50 : 64; } }
+    int sortLeft { get { return shareLeft-sortWidth-8; } }
     int grip, dragging, startShare, startRate, startLifetime, startRows, startWidth;
     float thumbGrab;
     float ThumbHeight { get { return Math.Max(14,Step*visible*visible/(float)rows.Count); } }
@@ -1017,10 +1100,10 @@ class FloatingWindow : Form
         menu.Items.Add(settings);
         int modes=Registry.GetValue(Preferences,"EstimateModes",null) as int?
             ?? (Equals(Registry.GetValue(Preferences,"RealtimeEstimate",0),1)?1:2);
-        realtime=new ToolStripMenuItem("实时预计") { CheckOnClick=true, Checked=(modes&1)!=0 };
-        fiveDay=new ToolStripMenuItem("5 天均速") { CheckOnClick=true, Checked=(modes&2)!=0 };
-        realtime.ToolTipText="按当前消耗趋势估算可用时长，空闲时显示“—”。";
-        fiveDay.ToolTipText="按近 5 天单对话均速估算可用时长，空闲时也显示。";
+        realtime=new ToolStripMenuItem(CurrentEstimate) { CheckOnClick=true, Checked=(modes&1)!=0 };
+        fiveDay=new ToolStripMenuItem(SingleEstimate) { CheckOnClick=true, Checked=(modes&2)!=0 };
+        realtime.ToolTipText="按当前消耗趋势估算剩余额度可用时长，空闲时显示“—”。";
+        fiveDay.ToolTipText="按近 5 天的单任务平均消耗速度估算可用时长，空闲时也显示。";
         EventHandler estimatesChanged=delegate {
             SaveSetting("EstimateModes",(realtime.Checked?1:0)|(fiveDay.Checked?2:0));
             if (hover==0) HoverAt(0,true);
@@ -1029,8 +1112,12 @@ class FloatingWindow : Form
         };
         realtime.Click+=estimatesChanged;
         fiveDay.Click+=estimatesChanged;
-        var percent=Option("悬浮球显示剩余百分比","ShowBallPercent");
+        var percent=Option("显示剩余额度","ShowBallPercent");
+        percent.ToolTipText="在悬浮球中显示本周剩余额度的百分比。";
+        var displayRate=Option("显示"+LiveRate,"ShowBallRate");
+        displayRate.ToolTipText="在悬浮球中显示运行中对话的"+RateTotal+"。关闭后，波浪水位仍随消耗速度变化。";
         var waves=Option("悬浮球波浪动画","AnimateWaves");
+        waves.ToolTipText=RateTotal+"越高，水位越高、波浪越快、颜色越红。20%/h 对应 90% 水位。关闭动画后水位和颜色仍会更新。";
         var keep=Option("收进托盘","KeepInTray");
         keep.ToolTipText="勾选后常驻托盘，点 × 隐藏面板。\n取消勾选后，点 × 退出程序。";
         ballOnMinimize=Option("最小化时显示悬浮球","BallOnMinimize");
@@ -1058,7 +1145,7 @@ class FloatingWindow : Form
         var autostart=new ToolStripMenuItem("开机自启");
         autostart.Click+=delegate { ToggleStartup(); };
         settings.DropDownItems.AddRange(new ToolStripItem[] {
-            realtime,fiveDay,new ToolStripSeparator(),sizes,percent,waves,new ToolStripSeparator(),keep,ballOnMinimize,autostart
+            realtime,fiveDay,new ToolStripSeparator(),sizes,percent,displayRate,waves,new ToolStripSeparator(),keep,ballOnMinimize,autostart
         });
         settings.DropDownOpening+=delegate { autostart.Checked=StartupHere(); };
         menu.Items.Add("退出",null,delegate { exiting=true; Close(); });
@@ -1078,10 +1165,11 @@ class FloatingWindow : Form
         LoadScale(ScaleFor(WindowDpi(this),area));
         ball=new UsageBall(scale,RestorePanel) { ContextMenuStrip=menu };
         ball.ScaleChanged=(dpi,bounds)=>ApplyScale(dpi,bounds,true);
-        EventHandler displayChanged=delegate { ball.SetDisplay(percent.Checked,waves.Checked); };
+        EventHandler displayChanged=delegate { ball.SetDisplay(percent.Checked,displayRate.Checked,waves.Checked); };
         percent.Click+=displayChanged;
+        displayRate.Click+=displayChanged;
         waves.Click+=displayChanged;
-        ball.SetDisplay(percent.Checked,waves.Checked);
+        ball.SetDisplay(percent.Checked,displayRate.Checked,waves.Checked);
         tip.Popup+=delegate(object sender,PopupEventArgs e) {
             if (tip.OwnerDraw) e.ToolTipSize=new Size(P(282),P(60+EstimateOffset));
         };
@@ -1248,8 +1336,8 @@ class FloatingWindow : Form
     }
     string EstimateNote(bool live)
     {
-        if (!live) return "（近 5 天单对话均速）";
-        return Remaining<Meter.LowBalance?"（当前合计均速估算）":"（按趋势估算）";
+        if (!live) return "（按近期趋势）";
+        return Remaining<Meter.LowBalance?"（当前合计均速估算）":"（按实时趋势）";
     }
     string EstimateHint(bool live)
     {
@@ -1257,9 +1345,9 @@ class FloatingWindow : Form
         string time=Estimate(live);
         if (time=="—") {
             if (!live) return "近 5 天暂无有效用量";
-            return rows.Any(r=>r.Active)?"实时预计暂无有效用量":"暂无运行中的对话";
+            return rows.Any(r=>r.Active)?"暂无有效用量，无法估算可用时长":"暂无运行中的对话";
         }
-        return (time=="至重置"?"可用":"可用 ")+time+EstimateNote(live);
+        return Forecast+(time=="至重置"?"":" ")+time+EstimateNote(live);
     }
     string HeaderHint()
     {
@@ -1272,7 +1360,7 @@ class FloatingWindow : Form
     {
         bool valid=HasQuota;
         string approx=estimated?"≈":"";
-        string text=valid ? String.Format("本周剩余{0}  已用{1}\n{2}个运行中  近期合计 {3}%/h\n{4:MM/dd HH:mm} 重置",
+        string text=valid ? String.Format("本周剩余 {0}  已用 {1}\n{2} 个运行中  "+RateTotal+" {3}%/h\n{4:MM/dd HH:mm} 重置",
             approx+QuotaLabel.Text(Remaining,estimated),approx+QuotaLabel.Text(used,estimated),
             rows.Count(r=>r.Active),activeRateText,Local(reset)) : Caption+"\n"+note;
         if (text.Length>63) text=text.Substring(0,text.LastIndexOf('\n'));
@@ -1315,7 +1403,7 @@ class FloatingWindow : Form
     {
         string live=Estimate(true),daily=ShowFiveDayLine?Estimate(false):null;
         if (live==null && daily==null) return;
-        int valueX=P(x+33);
+        int valueX=P(x+59);
         float noteX=valueX+Math.Max(live==null?0:g.MeasureString(live,durationFont).Width,
             daily==null?0:g.MeasureString(daily,durationFont).Width);
         using(var hint=new SolidBrush(Color.FromArgb(137,145,158))) {
@@ -1325,10 +1413,31 @@ class FloatingWindow : Form
                 if (Remaining==0 || time=="—")
                     g.DrawString(EstimateHint(i==0),body,dark,P(x),P(y));
                 else {
-                    g.DrawString("可用",body,dark,P(x),P(y));
+                    g.DrawString(Forecast,body,dark,P(x),P(y));
                     g.DrawString(time,durationFont,dark,valueX,P(y));
                     g.DrawString(EstimateNote(i==0),body,hint,noteX,P(y));
                 }
+                y+=24;
+            }
+        }
+    }
+    void DrawBallEstimates(Graphics g,Brush dark,Brush grey,StringFormat right)
+    {
+        if (!realtime.Checked && !fiveDay.Checked) return;
+        if (Remaining==0) {
+            g.DrawString("本周额度已用尽",body,dark,P(25),P(49));
+            return;
+        }
+        int extra=BothEstimates?24:0;
+        g.DrawString(Forecast,body,grey,P(25),P(49+extra/2));
+        Fill(g,edge,89,54,1,10+extra,.5f);
+        int y=49;
+        using(var blue=new SolidBrush(accent)) {
+            foreach(bool live in new[]{true,false}) {
+                string time=Estimate(live);
+                if (time==null) continue;
+                g.DrawString(live?CurrentEstimate:SingleEstimate,body,grey,P(104),P(y));
+                g.DrawString(time,durationFont,time=="—"?grey:blue,new PointF(P(287),P(y+3)),right);
                 y+=24;
             }
         }
@@ -1350,14 +1459,15 @@ class FloatingWindow : Form
             if (!HasQuota) { g.DrawString(note,body,grey,P(25),P(24)); return; }
             g.DrawString("本周剩余",heading,dark,P(25),P(21));
             g.DrawString("已用",heading,dark,P(166),P(21));
-            using(var hint=new SolidBrush(Color.FromArgb(134,144,158)))
-            using(var part=estimated?Face("Microsoft YaHei UI",11,true):null) {
-                QuotaLabel.Draw(g,QuotaLabel.Text(Remaining,estimated),heading,part,dark,hint,P(96),P(31));
-                QuotaLabel.Draw(g,QuotaLabel.Text(used,estimated),heading,part,dark,hint,P(207),P(31));
+            using(var part=Face("Microsoft YaHei UI",11,false)) {
+                QuotaLabel.Draw(g,QuotaLabel.Text(Remaining,estimated),heading,part,dark,grey,P(96),P(38));
+                QuotaLabel.Draw(g,QuotaLabel.Text(used,estimated),heading,part,dark,grey,P(207),P(38));
             }
             int shift=EstimateOffset;
-            DrawEstimates(g,dark,25,49);
-            g.DrawString(running.Count+" 个运行中    近期均速合计 "+activeRateText+"%/h",body,dark,P(25),P(73+shift));
+            DrawBallEstimates(g,dark,grey,right);
+            if (running.Count>0) Fill(g,green,26,81+shift,6,6,3);
+            g.DrawString(running.Count+" 个运行中",body,dark,P(running.Count>0?36:25),P(73+shift));
+            g.DrawString(RateTotal+" "+activeRateText+"%/h",body,dark,new PointF(P(287),P(73+shift)),right);
             g.DrawString(Local(reset).ToString("MM/dd HH:mm")+" 重置",body,grey,P(25),P(97+shift));
             if (running.Count==0) return;
             using(var border=new Pen(edge,scale)) g.DrawLine(border,P(28),P(126+shift),P(284),P(126+shift));
@@ -1479,7 +1589,7 @@ class FloatingWindow : Form
             return;
         }
         // 面板按钮中心和悬浮球中心使用同一个屏幕坐标系。
-        float ax=P(barLeft+48), ay=P(23);
+        float ax=P(barLeft+48), ay=P(HeaderCenter);
         float x=Left-surface.Left+ax, y=Top-surface.Top+ay;
         float k=Ease(t,.02f,.9f), size=1-k;
         x+=(ball.Left-surface.Left+ball.Width*.5f-x)*k;
@@ -1562,7 +1672,7 @@ class FloatingWindow : Form
                 forecastRate=meter.ForecastRate; singleRate=meter.SingleRate;
                 previous=rows=data; SortRows();
             } else if (Visible && (paintedLive!=Estimate(true) || paintedFiveDay!=Estimate(false))) {
-                Invalidate(new Rectangle(0,0,Width,P(49)));
+                Invalidate(new Rectangle(0,0,Width,P(ColumnTop)));
             }
         } catch (Exception) {
             if (IsDisposed) return;
@@ -1641,10 +1751,10 @@ class FloatingWindow : Form
     {
         bool wasScrolling=scroll.Moving;
         bool content=wasScrolling || rowTop.Moving || rowLight.Moving || tab.Moving;
-        if (glow.Moving) Invalidate(new Rectangle(P(barLeft-1),P(6),P(130),P(35)));
+        if (glow.Moving) Invalidate(new Rectangle(P(barLeft-1),P(HeaderCenter-17),P(130),P(35)));
         if (sortHover.Moving) InvalidateSort();
         glow.Step(); rowTop.Step(); rowLight.Step(); tab.Step(); sortHover.Step(); scroll.Step();
-        if (content) Invalidate(new Rectangle(0,P(50),Width,Height-P(50)));
+        if (content) Invalidate(new Rectangle(0,P(ColumnTop),Width,Height-P(ColumnTop)));
         if (wasScrolling && !scroll.Moving) CheckPointer();
         if (!glow.Moving && !rowTop.Moving && !rowLight.Moving && !tab.Moving && !sortHover.Moving && !scroll.Moving) feedback.Stop();
     }
@@ -1673,10 +1783,10 @@ class FloatingWindow : Form
     }
     void MetricBar(Graphics g,int x,int y,int width,double fraction,Color color)
     {
-        Fill(g,Color.FromArgb(232,237,243),x,y+25,width,3,1.5f);
+        Fill(g,Color.FromArgb(232,237,243),x,y+Step/2+10,width,3,1.5f);
         if (fraction<=0) return;
         float length=Math.Max(1f/scale,(float)(width*fraction));
-        Fill(g,color,x,y+25,length,3,Math.Min(1.5f,length/2));
+        Fill(g,color,x,y+Step/2+10,length,3,Math.Min(1.5f,length/2));
     }
     void MetricCell(Graphics g,string text,int left,int y,int width,double fraction,Color color)
     {
@@ -1720,61 +1830,68 @@ class FloatingWindow : Form
         var flags=TextFormatFlags.NoPadding|TextFormatFlags.SingleLine;
         return (int)Math.Ceiling(TextRenderer.MeasureText(g,text,font,Size.Empty,flags).Width/scale);
     }
+    void DrawUsedQuota(Graphics g,int x,bool tight)
+    {
+        var state=g.Save();
+        g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        using (var dark=new SolidBrush(ink))
+        using (var grey=new SolidBrush(muted))
+            QuotaLabel.Draw(g,QuotaLabel.Text(used,estimated),tight?durationFont:value,tight?shortDuration:number,
+                dark,grey,P(x),P(HeaderCenter+(tight?5:7)));
+        g.Restore(state);
+    }
     void DrawHeader(Graphics g)
     {
         paintedLive=Estimate(true);
         paintedFiveDay=Estimate(false);
-        int live=rows.Count(r=>r.Active);
-        string usedText=HasQuota?QuotaLabel.Text(used,estimated):"—";
         bool narrow=BothEstimates && widthDip<492;
         bool tight=BothEstimates && widthDip<471;
-        int left=BothEstimates && widthDip<451?16:45;
+        int left=BothEstimates && widthDip<463?16:45;
         int percentX=left+(narrow?32:61);
         int x=percentX+(tight?42:59);
-        if (left==45) g.DrawImage(mark,new Rectangle(P(15),P(12),P(22),P(22)));
-        Label(g,narrow?"已用":"本周已用",title,ink,left,8,percentX-left,30);
-        if (estimated && HasQuota) {
-            var hint=g.TextRenderingHint;
-            g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            using(var dark=new SolidBrush(ink))
-            using(var grey=new SolidBrush(Color.FromArgb(134,144,158)))
-                QuotaLabel.Draw(g,usedText,tight?durationFont:value,tight?shortDuration:number,dark,grey,P(percentX),P(22.5));
-            g.TextRenderingHint=hint;
-        } else Label(g,usedText,tight?durationFont:value,ink,percentX,7,x-percentX,31);
+        if (left==45) g.DrawImage(mark,new Rectangle(P(15),P(HeaderCenter-11),P(22),P(22)));
+        Label(g,narrow?"已用":"本周已用",title,ink,left,HeaderCenter-15,percentX-left,30);
+        if (HasQuota) DrawUsedQuota(g,percentX,tight);
+        else Label(g,"—",tight?durationFont:value,ink,percentX,HeaderCenter-15,x-percentX,30);
 
-        int timeX=Math.Min(barLeft-88,262);
-        if (live>0) {
-            bool full=!BothEstimates && timeX>=(live<10?230:237);
-            Fill(g,green,x,20,6,6,3);
-            string count=full?"运行中 "+live:live.ToString();
-            Label(g,count,small,muted,x+10,9,full?timeX-x-14:24,28);
-            if (BothEstimates) x+=10+TextWidth(g,count,small);
-        }
         if (BothEstimates) {
             string first=paintedLive.Replace(" ",""),second=paintedFiveDay.Replace(" ","");
-            const int trendLabel=28,singleLabel=40;
-            int room=barLeft-x-3;
-            bool compact=room<trendLabel+singleLabel+15+TextWidth(g,first,durationFont)+TextWidth(g,second,durationFont);
-            Font digits=compact?shortDuration:durationFont;
-            int length=TextWidth(g,first,digits);
-            int gap=Math.Min(15,(room-trendLabel-singleLabel-length-TextWidth(g,second,digits))/3);
-            x+=gap;
-            Label(g,"实时",small,muted,x,9,trendLabel,28);
-            Label(g,first,digits,first=="—"?muted:accent,x+trendLabel,9,length+2,28);
-            x+=trendLabel+length+gap;
-            Fill(g,edge,x,16,1,14,.5f);
-            x+=gap;
-            Label(g,"单对话",small,muted,x,9,singleLabel,28);
-            Label(g,second,digits,second=="—"?muted:accent,x+singleLabel,9,barLeft-x-singleLabel,28);
+            int padding=Math.Min(12,Math.Max(0,(barLeft-x-190)/4));
+            int start=Math.Min(x+12+padding,barLeft-185);
+            int end=Math.Min(barLeft-3-padding,start+190+padding*2);
+            Label(g,Forecast,small,ink,start,HeaderCenter-15,52,30);
+            Fill(g,edge,start+54+padding/2,HeaderCenter-16,1,32,.5f);
+            int labelX=start+61+padding;
+            int timeX=labelX+TextWidth(g,CurrentEstimate,small)+5;
+            int space=end-timeX;
+            Font digits=Math.Max(TextWidth(g,first,durationFont),TextWidth(g,second,durationFont))>space-2
+                ?shortDuration:durationFont;
+            Label(g,CurrentEstimate,small,muted,labelX,HeaderCenter-20,timeX-labelX,19);
+            Label(g,SingleEstimate,small,muted,labelX,HeaderCenter+1,timeX-labelX,19);
+            Label(g,first,digits,first=="—"?muted:accent,timeX,HeaderCenter-20,space,19,TextFormatFlags.Right);
+            Label(g,second,digits,second=="—"?muted:accent,timeX,HeaderCenter+1,space,19,TextFormatFlags.Right);
         } else if (realtime.Checked || fiveDay.Checked) {
+            int timeX=(x+barLeft-114)/2;
             string time=paintedLive??paintedFiveDay;
-            Label(g,"可用",small,muted,timeX,14,28,18);
-            Label(g,time,durationFont,time=="—"?muted:accent,timeX+30,14,57,18);
+            Label(g,Forecast,small,muted,timeX,HeaderCenter-9,54,18);
+            Label(g,time,durationFont,time=="—"?muted:accent,timeX+56,HeaderCenter-9,58,18);
         }
+    }
+    void DrawNameHeader(Graphics g)
+    {
+        const string heading="对话名称";
+        int left=compactNameHeader?10:16;
+        Font font=compactNameHeader?small:body;
+        int dot=left+TextWidth(g,heading,font)+(compactNameHeader?5:8);
+        Label(g,heading,font,ink,left,ColumnCenter-15,dot-left,30);
+        int live=rows.Count(r=>r.Active);
+        if (live==0) return;
+        Fill(g,green,dot,ColumnCenter-3,6,6,3);
+        Label(g,live.ToString(),small,muted,dot+10,ColumnCenter-15,sortLeft-dot-10,30);
     }
     void InvalidateSort()
     {
-        Invalidate(new Rectangle(P(sortLeft-1),P(52),P(66),P(32)));
+        Invalidate(new Rectangle(P(sortLeft-1),P(ColumnTop),P(sortWidth+2),P(Start-ColumnTop)));
     }
     void DrawSort(Graphics g)
     {
@@ -1782,15 +1899,16 @@ class FloatingWindow : Form
         float hot=sortHover.Value,slide=tab.Value;
         bool down=pressed==3 && hover==3;
         if (hot>0 || down)
-            Fill(g,Color.FromArgb(down?220:(int)(130*hot),209,224,247),x,55,64,24,6);
+            Fill(g,Color.FromArgb(down?220:(int)(130*hot),209,224,247),x,ColumnCenter-12,sortWidth,24,6);
         var tone=Color.FromArgb((int)(muted.R+(accent.R-muted.R)*hot),
             (int)(muted.G+(accent.G-muted.G)*hot),(int)(muted.B+(accent.B-muted.B)*hot));
-        int y=57+(down?1:0), shift=(int)Math.Round(20*slide);
+        int y=ColumnCenter-10+(down?1:0), shift=(int)Math.Round(20*slide);
         var state=g.Save();
         g.SetClip(new Rectangle(P(x),P(y),P(48),P(20)),System.Drawing.Drawing2D.CombineMode.Intersect);
         if (slide<1) Label(g,"按用量",small,tone,x+6,y-shift,41,20);
         if (slide>0) Label(g,"按时间",small,tone,x+6,y+20-shift,41,20);
         g.Restore(state);
+        if (compactNameHeader) return;
         int arrow=x+53,tipY=y+14+(int)Math.Round(2*hot+4*Math.Min(slide,1-slide));
         using (var pen=new Pen(tone,Math.Max(1,scale*1.2f))) {
             g.DrawLine(pen,P(arrow),P(tipY-9),P(arrow),P(tipY));
@@ -1811,37 +1929,37 @@ class FloatingWindow : Form
             bool down=pressed==lastButton && hover==pressed;
             int inset=down?2:0;
             var tint=lastButton==2 ? Color.MistyRose : down ? edge : Color.FromArgb(232,237,243);
-            Fill(g,Color.FromArgb((int)(255*glow.Value),tint),center-14+inset,9+inset,28-2*inset,28-2*inset,5);
+            Fill(g,Color.FromArgb((int)(255*glow.Value),tint),center-14+inset,HeaderCenter-14+inset,28-2*inset,28-2*inset,5);
         }
         using (var pen=new Pen(muted,Math.Max(1,scale*1.3f))) {
-            for (int i=-1;i<=1;i++) Fill(g,muted,barLeft+14.7f+i*5,21.7f,2.6f,2.6f,1.3f);
+            for (int i=-1;i<=1;i++) Fill(g,muted,barLeft+14.7f+i*5,HeaderCenter-1.3f,2.6f,2.6f,1.3f);
             if (!capturing) {
-                g.DrawEllipse(pen,P(barLeft+42),P(17),P(12),P(12));
-                Fill(g,muted,barLeft+46,21,4,4,2);
+                g.DrawEllipse(pen,P(barLeft+42),P(HeaderCenter-6),P(12),P(12));
+                Fill(g,muted,barLeft+46,HeaderCenter-2,4,4,2);
             }
-            g.DrawLine(pen,P(barLeft+75),P(23),P(barLeft+86),P(23));
-            g.DrawLine(pen,P(barLeft+107),P(18),P(barLeft+117),P(28));
-            g.DrawLine(pen,P(barLeft+117),P(18),P(barLeft+107),P(28));
+            g.DrawLine(pen,P(barLeft+75),P(HeaderCenter),P(barLeft+86),P(HeaderCenter));
+            g.DrawLine(pen,P(barLeft+107),P(HeaderCenter-5),P(barLeft+117),P(HeaderCenter+5));
+            g.DrawLine(pen,P(barLeft+117),P(HeaderCenter-5),P(barLeft+107),P(HeaderCenter+5));
         }
-        Fill(g,edge,16,46,widthDip-32,2,1);
-        if (used>0) Fill(g,accent,16,46,Math.Max(2,(float)used*(widthDip-32)/100),2,1);
-        if (e.ClipRectangle.Bottom<P(50)) return;
+        Fill(g,edge,16,UsageBar,widthDip-32,2,1);
+        if (used>0) Fill(g,accent,16,UsageBar,Math.Max(2,(float)used*(widthDip-32)/100),2,1);
+        if (e.ClipRectangle.Bottom<=P(ColumnTop)) return;
         using (var p=new Pen(edge,scale)) {
             int bottom=Start+visible*Step+10;
             for(int j=10;j<=14;j+=4) g.DrawLine(p,P(widthDip-j),P(bottom-6),P(widthDip-6),P(bottom-j));
         }
-        Label(g,"对话名称",body,ink,16,52,60,30);
+        DrawNameHeader(g);
         DrawSort(g);
         float slide=tab.Value;
         Divider(g,shareLeft,16);
         Divider(g,rateLeft,32);
         Divider(g,lifetimeLeft,128);
-        Label(g,"周占比 (%)",small,muted,shareLeft+2,52,shareWidth-8,30,TextFormatFlags.Right);
-        Label(g,"近期均速(%/h)",small,muted,rateLeft+2,51,rateWidth-8,17,TextFormatFlags.Right);
+        Label(g,"周占比 (%)",small,muted,shareLeft+2,ColumnCenter-15,shareWidth-8,30,TextFormatFlags.Right);
+        Label(g,LiveRate+"(%/h)",small,muted,rateLeft+2,ColumnCenter-17,rateWidth-8,17,TextFormatFlags.Right);
         string total=HasQuota ? activeRateText : "—";
-        Label(g,"合计 "+total,compactNumber,Color.FromArgb(19,116,106),rateLeft+2,67,rateWidth-8,16,TextFormatFlags.Right);
-        Label(g,"累计均速(%/h)",small,muted,lifetimeLeft+2,52,lifetimeWidth-8,30,TextFormatFlags.Right);
-        using (var line=new Pen(Color.FromArgb(232,235,239))) g.DrawLine(line,P(16),P(85),P(widthDip-16),P(85));
+        Label(g,"合计 "+total,compactNumber,Color.FromArgb(19,116,106),rateLeft+2,ColumnCenter+1,rateWidth-8,16,TextFormatFlags.Right);
+        Label(g,"累计均速(%/h)",small,muted,lifetimeLeft+2,ColumnCenter-15,lifetimeWidth-8,30,TextFormatFlags.Right);
+        using (var line=new Pen(Color.FromArgb(232,235,239))) g.DrawLine(line,P(16),P(Start-3),P(widthDip-16),P(Start-3));
         if (note!="") {
             Label(g,note,body,muted,10,Start,widthDip-20,34,TextFormatFlags.HorizontalCenter);
             return;
@@ -1851,7 +1969,7 @@ class FloatingWindow : Form
             9,Start+Step*rowTop.Value+1,widthDip-18,Step-2,6);
         for (int i=(int)scroll.Value;i<visible+scroll.Value && i<rows.Count;i++) {
             var r=rows[i]; int y=Start+(int)Math.Round(Step*(i-scroll.Value));
-            if (r.Active) Fill(g,green,16,y+13,6,6,3);
+            if (r.Active) Fill(g,green,16,y+Step/2-3,6,6,3);
             int x=29;
             if (slide>.83f) {
                 DateTime local=Local(r.Time);
@@ -1877,19 +1995,19 @@ class FloatingWindow : Form
     {
         bool hot=dragging==code || grip==code;
         using (var p=new Pen(hot?accent:edge,hot?2*scale:scale))
-            g.DrawLine(p,P(x),P(hot?56:60),P(x),P(hot?80:75));
+            g.DrawLine(p,P(x),P(ColumnCenter-(hot?14:9)),P(x),P(ColumnCenter+(hot?14:9)));
     }
 
     int Hit(Point pt)
     {
         float x=pt.X/scale, y=pt.Y/scale;
-        if (y<51) {
+        if (y<ColumnTop) {
             x-=barLeft;
-            if (y<7 || y>39 || x<0 || x>128) return 0;
+            if (Math.Abs(y-HeaderCenter)>16 || x<0 || x>128) return 0;
             return x<32 ? 6 : x<64 ? 7 : x<96 ? 1 : 2;
         }
-        if (y>=52 && y<=84) {
-            if (x>=sortLeft && x<sortLeft+64) return 3;
+        if (y<Start-3) {
+            if (x>=sortLeft && x<sortLeft+sortWidth) return 3;
             if (x>=10 && x<sortLeft) return 4;
             if (x>=shareLeft) return x<rateLeft?5:x<lifetimeLeft?8:9;
         }
@@ -1910,7 +2028,7 @@ class FloatingWindow : Form
         int band=dx<=P(13) && dy<=P(13) ? P(13) : P(5);
         int edges=(dx<=band ? p.X<Width/2 ? 1:2 : 0) | (dy<=band ? p.Y<Height/2 ? 4:8 : 0);
         if (edges!=0) return edges;
-        if (p.Y>=P(52) && p.Y<=P(84)) {
+        if (p.Y>=P(ColumnTop) && p.Y<P(Start-3)) {
             if (Math.Abs(p.X-P(shareLeft))<=P(6)) return 16;
             if (Math.Abs(p.X-P(rateLeft))<=P(6)) return 32;
             if (Math.Abs(p.X-P(lifetimeLeft))<=P(6)) return 128;
@@ -1932,7 +2050,7 @@ class FloatingWindow : Form
             if (dragging==16) shareWidth=Math.Max(MinShare,Math.Min(startShare-dx,limit-rateWidth-lifetimeWidth));
             else if (dragging==32) rateWidth=Math.Max(MinRate,Math.Min(startRate-dx,limit-shareWidth-lifetimeWidth));
             else lifetimeWidth=Math.Max(MinRate,Math.Min(startLifetime-dx,limit-shareWidth-rateWidth));
-            Invalidate(new Rectangle(0,P(50),Width,Height-P(50)));
+            Invalidate(new Rectangle(0,P(ColumnTop),Width,Height-P(ColumnTop)));
             return;
         }
         int width=widthDip, count=visible;
@@ -1974,7 +2092,7 @@ class FloatingWindow : Form
         int next=pressed<0 ? GripAt(p) : 0;
         if (grip!=next) {
             if (grip==64 || next==64) Invalidate(new Rectangle(Width-P(15),P(Start),P(15),Height-P(Start)));
-            else if (grip>=16 || next>=16) Invalidate(new Rectangle(0,P(52),Width,P(32)));
+            else if (grip>=16 || next>=16) Invalidate(new Rectangle(0,P(ColumnTop),Width,P(Start-ColumnTop)));
             grip=next; refresh=true;
         }
         HoverAt(grip==0 && ClientRectangle.Contains(p)?Hit(p):-1,refresh);
@@ -2004,7 +2122,7 @@ class FloatingWindow : Form
         if (hit==6) text="菜单";
         if (hit==7) text="切换为悬浮球";
         if (hit==5) text="周占比跨周累加，蓝条满格代表一周额度。";
-        if (hit==8) text="按近 10 分钟的消耗加权，越近权重越高。\n合计仅含运行中的对话。满格代表本列最高值。";
+        if (hit==8) text=LiveRate+"按近 10 分钟的消耗加权，越近权重越高。\n合计仅含运行中的对话。满格代表本列最高值。";
         if (hit==9) text="累计用量 ÷ 实际运行时长。满格代表本列最高值。\n主对话与子代理重叠的时间只算一次。";
         if (hit>=10) {
             var r=rows[offset+hit-10];
@@ -2013,7 +2131,7 @@ class FloatingWindow : Form
             text=r.Name+"\n"+Local(r.Time).ToString("MM-dd HH:mm")+(r.Active?"  ·  运行中":"")+"\n"+
                  "总 Token "+FormatTokens(r.TotalTokens)+"\n"+
                  "本周占比 "+Share(r,true)+"  ·  累计周占比 "+Share(r)+"\n"+
-                 String.Format("本周运行 {0}:{1:00}:{2:00}  ·  近 10 分钟均速 {3}\n",
+                 String.Format("本周运行 {0}:{1:00}:{2:00}  ·  "+LiveRate+" {3}\n",
                     (int)span.TotalHours,span.Minutes,span.Seconds,Rate(r))+
                  String.Format("累计运行 {0}:{1:00}:{2:00}  ·  累计均速 {3}",
                     (int)total.TotalHours,total.Minutes,total.Seconds,Rate(r,true));
@@ -2044,7 +2162,7 @@ class FloatingWindow : Form
         Capture=true; pressed=hit; HoverAt(hit,false);
         if (hit==3) { InvalidateSort(); return; }
         if (hit==lastButton) glow.Set(1,true);
-        Invalidate(new Rectangle(P(barLeft-1),P(6),P(130),P(35)));
+        Invalidate(new Rectangle(P(barLeft-1),P(HeaderCenter-17),P(130),P(35)));
     }
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
@@ -2055,7 +2173,7 @@ class FloatingWindow : Form
         if (!Capture && pressed!=-1) {
             if (pressed==3) InvalidateSort();
             pressed=-1;
-            Invalidate(new Rectangle(P(barLeft-1),P(6),P(130),P(35)));
+            Invalidate(new Rectangle(P(barLeft-1),P(HeaderCenter-17),P(130),P(35)));
         }
     }
     protected override void OnMouseUp(MouseEventArgs e)
@@ -2066,7 +2184,7 @@ class FloatingWindow : Form
         int hit=pressed;
         Capture=false;
         if (switching || !ClientRectangle.Contains(e.Location) || Hit(e.Location)!=hit) return;
-        if (hit==6) menu.Show(this,new Point(P(barLeft-1),P(38)));
+        if (hit==6) menu.Show(this,new Point(P(barLeft-1),P(HeaderCenter+15)));
         if (hit==7) ToBall();
         if (hit==1) MinimizePanel();
         if (hit==2) Close();
