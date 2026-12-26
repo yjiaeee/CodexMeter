@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.1")]
 
 static class IndexDb
 {
@@ -981,7 +981,8 @@ class FloatingWindow : Form
     const string Caption="Codex 周额度";
     const string Forecast="预计可用",CurrentEstimate="维持当前速度",SingleEstimate="运行单个任务";
     const string LiveRate="实时均速",RateTotal=LiveRate+"合计";
-    const string Preferences=@"HKEY_CURRENT_USER\Software\CodexMeter";
+    const string PreferencePath=@"Software\CodexMeter";
+    const string Preferences=@"HKEY_CURRENT_USER\"+PreferencePath;
     const int RestoreMessage=0x8001;
     const int DefaultWidth=552, HeaderCenter=29, UsageBar=HeaderCenter*2;
     const int ColumnTop=UsageBar+2, ColumnCenter=ColumnTop+22, Start=ColumnTop+46;
@@ -1006,13 +1007,116 @@ class FloatingWindow : Form
     int sizeMode;
     bool scaling;
     Font body, small, number, compactNumber, title, value, durationFont, shortDuration;
-    readonly Color ink=Color.FromArgb(31,35,43), muted=Color.FromArgb(98,106,119),
-        accent=Color.FromArgb(42,104,209), green=Color.FromArgb(20,158,99),
-        faint=Color.FromArgb(243,245,248), edge=Color.FromArgb(218,222,229);
+    enum Theme { SystemDefault, Light, Dark }
+    Theme theme;
+    bool darkMode,forecastTip;
+    Color ink,muted,accent,green,faint,edge,track,rule,shareBar,weekBar,rateBar,lifetimeBar,totalInk;
+    readonly ToolStripLabel credit=new ToolStripLabel("By Yjiae") { Padding=new Padding(0,3,0,3) };
+
+    sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        readonly FloatingWindow panel;
+        public DarkMenuRenderer(FloatingWindow panel) { this.panel=panel; RoundedEdges=false; }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            e.Graphics.Clear(panel.BackColor);
+        }
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using(var pen=new Pen(panel.edge))
+                e.Graphics.DrawRectangle(pen,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);
+        }
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected && !e.Item.Pressed) return;
+            using(var brush=new SolidBrush(panel.track))
+                e.Graphics.FillRectangle(brush,2,0,e.Item.Width-4,e.Item.Height);
+        }
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor=e.Item is ToolStripLabel || !e.Item.Enabled ? panel.muted : panel.ink;
+            base.OnRenderItemText(e);
+        }
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor=panel.muted;
+            base.OnRenderArrow(e);
+        }
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            var r=e.ImageRectangle;
+            using(var pen=new Pen(panel.accent,Math.Max(1.6f,r.Height*.13f))) {
+                int x=r.Left+r.Width/2,y=r.Top+r.Height/2;
+                e.Graphics.DrawLine(pen,x-r.Width/3,y,x-r.Width/10,y+r.Height/4);
+                e.Graphics.DrawLine(pen,x-r.Width/10,y+r.Height/4,x+r.Width/3,y-r.Height/4);
+            }
+        }
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y=e.Item.Height/2;
+            using(var pen=new Pen(panel.edge)) e.Graphics.DrawLine(pen,6,y,e.Item.Width-6,y);
+        }
+    }
+
+    ToolStripMenuItem ThemeMenu()
+    {
+        theme=(Theme)Math.Max(0,Math.Min(2,Registry.GetValue(Preferences,"Theme",null) as int? ?? 0));
+        var themes=new ToolStripMenuItem("界面主题");
+        foreach(string name in new[]{"跟随系统","浅色模式","深色模式"}) {
+            Theme mode=(Theme)themes.DropDownItems.Count;
+            var item=new ToolStripMenuItem(name) { Checked=theme==mode };
+            item.Click+=delegate {
+                if (theme==mode) return;
+                theme=mode;
+                foreach(ToolStripMenuItem option in themes.DropDownItems) option.Checked=option==item;
+                SaveSetting("Theme",(int)theme);
+                ApplyTheme();
+            };
+            themes.DropDownItems.Add(item);
+        }
+        return themes;
+    }
+
+    void ApplyTheme()
+    {
+        const string personalize=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        bool useDark=theme==Theme.Dark || (theme==Theme.SystemDefault &&
+            Equals(Registry.GetValue(personalize,"AppsUseLightTheme",1),0));
+        if (!ink.IsEmpty && useDark==darkMode) return;
+        darkMode=useDark;
+        BackColor=useDark?Color.FromArgb(24,28,35):Color.White;
+        ink=useDark?Color.FromArgb(234,238,245):Color.FromArgb(31,35,43);
+        muted=useDark?Color.FromArgb(169,181,198):Color.FromArgb(98,106,119);
+        accent=useDark?Color.FromArgb(123,182,255):Color.FromArgb(42,104,209);
+        green=useDark?Color.FromArgb(69,209,151):Color.FromArgb(20,158,99);
+        faint=useDark?Color.FromArgb(37,44,54):Color.FromArgb(243,245,248);
+        edge=useDark?Color.FromArgb(62,72,88):Color.FromArgb(218,222,229);
+        track=useDark?Color.FromArgb(52,61,75):Color.FromArgb(232,237,243);
+        rule=useDark?Color.FromArgb(50,59,73):Color.FromArgb(232,235,239);
+        weekBar=useDark?Color.FromArgb(178,158,242):Color.FromArgb(143,132,208);
+        shareBar=useDark?Color.FromArgb(109,165,242):Color.FromArgb(80,137,223);
+        rateBar=useDark?Color.FromArgb(68,194,176):Color.FromArgb(37,156,147);
+        lifetimeBar=useDark?Color.FromArgb(149,169,198):Color.FromArgb(115,130,156);
+        totalInk=useDark?Color.FromArgb(96,214,196):Color.FromArgb(19,116,106);
+        ForeColor=ink;
+        credit.ForeColor=muted;
+        menu.BackColor=BackColor;
+        menu.ForeColor=ink;
+        if (useDark) menu.Renderer=new DarkMenuRenderer(this);
+        else menu.RenderMode=ToolStripRenderMode.ManagerRenderMode;
+        tip.BackColor=useDark?faint:SystemColors.Info;
+        tip.ForeColor=useDark?ink:SystemColors.InfoText;
+        tip.OwnerDraw=forecastTip || useDark;
+        if (details!=null) ShowDetails();
+        Invalidate();
+    }
+
     readonly ToolTip tip=new ToolTip { ShowAlways=true, InitialDelay=350, ReshowDelay=60, AutoPopDelay=15000 };
     readonly Timer timer=new Timer();
     readonly NotifyIcon tray=new NotifyIcon();
-    readonly ToolStripMenuItem ballOnMinimize,realtime,fiveDay;
+    readonly ToolStripMenuItem ballWhenHidden,realtime,fiveDay;
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly Meter meter;
     readonly UsageBall ball;
@@ -1061,11 +1165,11 @@ class FloatingWindow : Form
     [STAThread]
     public static void Main(string[] args)
     {
-        bool compact=args.Contains("--ball");
+        bool onLogin=args.Contains("--startup"),compact=args.Contains("--ball");
         bool first;
         using (var single=new System.Threading.Mutex(true,@"Local\CodexWeeklyMeter",out first)) {
             if (!first) {
-                if (compact) return;
+                if (onLogin || compact) return;
                 IntPtr window=FindWindow(null,Caption);
                 if (window!=IntPtr.Zero) SendMessage(window,RestoreMessage,IntPtr.Zero,IntPtr.Zero);
                 return;
@@ -1076,15 +1180,39 @@ class FloatingWindow : Form
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex");
             using (var app=new FloatingWindow(home)) {
                 app.FormClosed+=delegate { Application.ExitThread(); };
-                app.StartMonitor(compact);
+                app.StartMonitor(onLogin,compact);
                 Application.Run();
             }
         }
     }
 
-    public void StartMonitor(bool compact)
+    static int EstimateModes()
     {
-        if (compact) ToBall(); else Show();
+        var saved=Registry.GetValue(Preferences,"EstimateModes",null) as int?;
+        if (saved.HasValue) return saved.Value;
+        var legacy=Registry.GetValue(Preferences,"RealtimeEstimate",null) as int?;
+        if (!legacy.HasValue) return 3;
+        return legacy.Value==1?1:2;
+    }
+
+    void InitializeStartup()
+    {
+        using(var key=Registry.CurrentUser.OpenSubKey(PreferencePath)) {
+            if (key!=null && key.ValueCount>0) return;
+        }
+        SaveSetting("BallOnMinimize",1);
+        if (!File.Exists(startup)) SetStartup(true);
+    }
+
+    public void StartMonitor(bool onLogin,bool compact)
+    {
+        if (compact && StartupArguments()=="--ball") onLogin=true;
+        if (onLogin && tray.Visible) MinimizePanel();
+        else if (compact && !onLogin) ToBall();
+        else {
+            Show();
+            if (!onLogin) InitializeStartup();
+        }
         BeginInvoke(new Action(async delegate { await Poll(); }));
     }
 
@@ -1098,8 +1226,7 @@ class FloatingWindow : Form
         var expand=menu.Items.Add("显示面板",null,delegate { RestorePanel(); });
         var settings=new ToolStripMenuItem("设置");
         menu.Items.Add(settings);
-        int modes=Registry.GetValue(Preferences,"EstimateModes",null) as int?
-            ?? (Equals(Registry.GetValue(Preferences,"RealtimeEstimate",0),1)?1:2);
+        int modes=EstimateModes();
         realtime=new ToolStripMenuItem(CurrentEstimate) { CheckOnClick=true, Checked=(modes&1)!=0 };
         fiveDay=new ToolStripMenuItem(SingleEstimate) { CheckOnClick=true, Checked=(modes&2)!=0 };
         realtime.ToolTipText="按当前消耗趋势估算剩余额度可用时长，空闲时显示“—”。";
@@ -1119,12 +1246,16 @@ class FloatingWindow : Form
         var waves=Option("悬浮球波浪动画","AnimateWaves");
         waves.ToolTipText=RateTotal+"越高，水位越高、波浪越快、颜色越红。20%/h 对应 90% 水位。关闭动画后水位和颜色仍会更新。";
         var keep=Option("收进托盘","KeepInTray");
-        keep.ToolTipText="勾选后常驻托盘，点 × 隐藏面板。\n取消勾选后，点 × 退出程序。";
-        ballOnMinimize=Option("最小化时显示悬浮球","BallOnMinimize");
-        tray.Visible=ballOnMinimize.Available=keep.Checked;
+        keep.ToolTipText="勾选后，开机自启、最小化或点 × 时收起主面板。\n取消勾选后，开机自启显示主面板，点 × 退出程序。";
+        ballWhenHidden=Option("收起时显示悬浮球","BallOnMinimize");
+        ballWhenHidden.ToolTipText="收进托盘时同时显示悬浮球。取消勾选后仅显示托盘图标。";
+        ballWhenHidden.Click+=delegate {
+            if (!Visible && tray.Visible) MinimizePanel();
+        };
+        tray.Visible=ballWhenHidden.Available=keep.Checked;
         keep.Click+=delegate {
             if (!keep.Checked && !Visible && !ball.Visible) RestorePanel();
-            tray.Visible=ballOnMinimize.Available=keep.Checked;
+            tray.Visible=ballWhenHidden.Available=keep.Checked;
             if (tray.Visible) UpdateTray();
         };
         sizeMode=Math.Max(0,Math.Min(2,Registry.GetValue(Preferences,"InterfaceSize",null) as int? ?? 1));
@@ -1143,14 +1274,15 @@ class FloatingWindow : Form
             sizes.DropDownItems.Add(choice);
         }
         var autostart=new ToolStripMenuItem("开机自启");
-        autostart.Click+=delegate { ToggleStartup(); };
+        autostart.Click+=delegate { SetStartup(!autostart.Checked); };
         settings.DropDownItems.AddRange(new ToolStripItem[] {
-            realtime,fiveDay,new ToolStripSeparator(),sizes,percent,displayRate,waves,new ToolStripSeparator(),keep,ballOnMinimize,autostart
+            realtime,fiveDay,new ToolStripSeparator(),sizes,ThemeMenu(),percent,displayRate,waves,new ToolStripSeparator(),
+            keep,ballWhenHidden,autostart
         });
-        settings.DropDownOpening+=delegate { autostart.Checked=StartupHere(); };
+        settings.DropDownOpening+=delegate { autostart.Checked=StartupArguments()!=null; };
         menu.Items.Add("退出",null,delegate { exiting=true; Close(); });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripLabel("By Yjiae") { ForeColor=muted, Padding=new Padding(0,3,0,3) });
+        menu.Items.Add(credit);
         menu.Opening+=delegate { expand.Visible=!Visible; };
         tray.ContextMenuStrip=ContextMenuStrip=menu;
         tray.MouseClick+=delegate(object sender,MouseEventArgs e) {
@@ -1158,7 +1290,7 @@ class FloatingWindow : Form
         };
         FormBorderStyle=FormBorderStyle.None;
         StartPosition=FormStartPosition.Manual;
-        BackColor=Color.White;
+        ApplyTheme();
         DoubleBuffered=TopMost=true;
         AutoScaleMode=AutoScaleMode.None;
         var area=Screen.PrimaryScreen.WorkingArea;
@@ -1171,11 +1303,22 @@ class FloatingWindow : Form
         waves.Click+=displayChanged;
         ball.SetDisplay(percent.Checked,displayRate.Checked,waves.Checked);
         tip.Popup+=delegate(object sender,PopupEventArgs e) {
-            if (tip.OwnerDraw) e.ToolTipSize=new Size(P(282),P(60+EstimateOffset));
+            if (forecastTip) e.ToolTipSize=new Size(P(282),P(60+EstimateOffset));
+            else if (darkMode) {
+                var size=TextRenderer.MeasureText(tip.GetToolTip(this),body,new Size(P(450),0),
+                    TextFormatFlags.NoPrefix|TextFormatFlags.WordBreak);
+                e.ToolTipSize=new Size(size.Width+P(16),size.Height+P(12));
+            }
         };
         tip.Draw+=delegate(object sender,DrawToolTipEventArgs e) {
-            e.DrawBackground();
-            e.DrawBorder();
+            e.Graphics.Clear(tip.BackColor);
+            using(var outline=new Pen(darkMode?edge:SystemColors.InfoText))
+                e.Graphics.DrawRectangle(outline,0,0,e.Bounds.Width-1,e.Bounds.Height-1);
+            if (!forecastTip) {
+                var rect=Rectangle.Inflate(e.Bounds,-P(8),-P(6));
+                TextRenderer.DrawText(e.Graphics,e.ToolTipText,body,rect,ink,TextFormatFlags.NoPrefix|TextFormatFlags.WordBreak);
+                return;
+            }
             e.Graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             using(var dark=new SolidBrush(ink))
             using(var grey=new SolidBrush(muted)) {
@@ -1205,7 +1348,7 @@ class FloatingWindow : Form
         FormClosing+=delegate(object sender,FormClosingEventArgs e) {
             if (!exiting && tray.Visible && Visible && e.CloseReason==CloseReason.UserClosing) {
                 e.Cancel=true;
-                ToTray();
+                MinimizePanel();
             }
         };
         FormClosed+=delegate {
@@ -1286,30 +1429,61 @@ class FloatingWindow : Form
         item.Click+=delegate { SaveSetting(key,item.Checked?1:0); };
         return item;
     }
-    bool StartupHere()
+    // IShellLinkW 的方法顺序由 Windows Shell 的 COM 接口定义。
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLink
     {
-        if (!File.Exists(startup)) return false;
-        try {
-            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-            return String.Equals(shell.CreateShortcut(startup).TargetPath,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase);
-        } catch (COMException) { return false; }
+        void GetPath([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,int length,IntPtr data,int flags);
+        void GetIDList(out IntPtr list);
+        void SetIDList(IntPtr list);
+        void GetDescription(IntPtr text,int length);
+        void SetDescription(IntPtr text);
+        void GetWorkingDirectory(IntPtr path,int length);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+        void GetArguments([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder args,int length);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out short key);
+        void SetHotkey(short key);
+        void GetShowCmd(out int cmd);
+        void SetShowCmd(int cmd);
+        void GetIconLocation(IntPtr file,int length,out int index);
+        void SetIconLocation(IntPtr file,int index);
+        void SetRelativePath(IntPtr path,int flags);
+        void Resolve(IntPtr window,int flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
     }
-    void ToggleStartup()
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink { }
+
+    string StartupArguments()
+    {
+        if (!File.Exists(startup)) return null;
+        try {
+            var link=(IShellLink)new ShellLink();
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(startup,0);
+            var buffer=new StringBuilder(1024);
+            link.GetPath(buffer,buffer.Capacity,IntPtr.Zero,0);
+            if (!String.Equals(buffer.ToString(),Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)) return null;
+            link.GetArguments(buffer,buffer.Capacity);
+            return buffer.ToString();
+        } catch (COMException) { return null; }
+    }
+
+    void SetStartup(bool enabled)
     {
         try {
-            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-            dynamic link=shell.CreateShortcut(startup);
-            string target=link.TargetPath;
-            if (File.Exists(startup) && String.Equals(target,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)) {
+            if (File.Exists(startup) && StartupArguments()==null)
+                throw new IOException("启动文件夹已有同名快捷方式。");
+            if (!enabled) {
                 File.Delete(startup);
-            } else {
-                if (File.Exists(startup) && (File.Exists(target) || !String.Equals(Path.GetFileName(target),"CodexMeter.exe",StringComparison.OrdinalIgnoreCase)))
-                    throw new IOException("启动文件夹已有同名快捷方式。");
-                link.TargetPath=Application.ExecutablePath;
-                link.Arguments="--ball";
-                link.WorkingDirectory=Application.StartupPath;
-                link.Save();
+                return;
             }
+            var link=(IShellLink)new ShellLink();
+            link.SetPath(Application.ExecutablePath);
+            link.SetArguments("--startup");
+            link.SetWorkingDirectory(Application.StartupPath);
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(startup,true);
         } catch (Exception ex) {
             MessageBox.Show("无法更改开机自启。\n"+ex.Message,Caption,MessageBoxButtons.OK,MessageBoxIcon.Warning);
         }
@@ -1406,7 +1580,7 @@ class FloatingWindow : Form
         int valueX=P(x+59);
         float noteX=valueX+Math.Max(live==null?0:g.MeasureString(live,durationFont).Width,
             daily==null?0:g.MeasureString(daily,durationFont).Width);
-        using(var hint=new SolidBrush(Color.FromArgb(137,145,158))) {
+        using(var hint=new SolidBrush(muted)) {
             for (int i=0;i<2;i++) {
                 string time=i==0?live:daily;
                 if (time==null) continue;
@@ -1429,8 +1603,8 @@ class FloatingWindow : Form
             return;
         }
         int extra=BothEstimates?24:0;
-        g.DrawString(Forecast,body,grey,P(25),P(49+extra/2));
-        Fill(g,edge,89,54,1,10+extra,.5f);
+        g.DrawString(Forecast,body,grey,P(34),P(49+extra/2));
+        Fill(g,edge,95,54,1,10+extra,.5f);
         int y=49;
         using(var blue=new SolidBrush(accent)) {
             foreach(bool live in new[]{true,false}) {
@@ -1450,7 +1624,7 @@ class FloatingWindow : Form
         float h=card.Height/scale;
         for (int i=9;i>0;i--)
             Fill(g,Color.FromArgb(3+(9-i)*2,24,42,66),10-i,12-i,292+2*i,h-21+2*i,12+i);
-        Fill(g,Color.White,10,9,292,h-21,12);
+        Fill(g,BackColor,10,9,292,h-21,12);
         using(var dark=new SolidBrush(ink))
         using(var grey=new SolidBrush(muted))
         using(var heading=Face("Microsoft YaHei UI",15,true))
@@ -1485,15 +1659,12 @@ class FloatingWindow : Form
     void MinimizePanel()
     {
         if (!tray.Visible) WindowState=FormWindowState.Minimized;
-        else if (ballOnMinimize.Checked) ToBall();
-        else ToTray();
-    }
-    void ToTray()
-    {
-        if (switching) return;
-        ClearFeedback();
-        Hide(); ball.Hide();
-        UpdateTray();
+        else if (ballWhenHidden.Checked) ToBall();
+        else if (!switching) {
+            ClearFeedback();
+            Hide(); ball.Hide();
+            UpdateTray();
+        }
     }
     void ToBall() { SwitchView(true); }
     void RestorePanel() { SwitchView(false); }
@@ -1640,6 +1811,9 @@ class FloatingWindow : Form
                 ApplyScale(WindowDpi(source),source.Bounds,ball.Visible);
             }));
         }
+        const int WmSettingChange=0x001A,WmThemeChanged=0x031A;
+        if ((msg.Msg==WmSettingChange || msg.Msg==WmThemeChanged) && ball!=null && theme==Theme.SystemDefault)
+            ApplyTheme();
         if (msg.Msg==RestoreMessage) { RestorePanel(); return; }
         base.WndProc(ref msg);
     }
@@ -1783,7 +1957,7 @@ class FloatingWindow : Form
     }
     void MetricBar(Graphics g,int x,int y,int width,double fraction,Color color)
     {
-        Fill(g,Color.FromArgb(232,237,243),x,y+Step/2+10,width,3,1.5f);
+        Fill(g,track,x,y+Step/2+10,width,3,1.5f);
         if (fraction<=0) return;
         float length=Math.Max(1f/scale,(float)(width*fraction));
         Fill(g,color,x,y+Step/2+10,length,3,Math.Min(1.5f,length/2));
@@ -1857,24 +2031,28 @@ class FloatingWindow : Form
         if (BothEstimates) {
             string first=paintedLive.Replace(" ",""),second=paintedFiveDay.Replace(" ","");
             int padding=Math.Min(12,Math.Max(0,(barLeft-x-190)/4));
-            int start=Math.Min(x+12+padding,barLeft-185);
-            int end=Math.Min(barLeft-3-padding,start+190+padding*2);
-            Label(g,Forecast,small,ink,start,HeaderCenter-15,52,30);
-            Fill(g,edge,start+54+padding/2,HeaderCenter-16,1,32,.5f);
-            int labelX=start+61+padding;
-            int timeX=labelX+TextWidth(g,CurrentEstimate,small)+5;
-            int space=end-timeX;
-            Font digits=Math.Max(TextWidth(g,first,durationFont),TextWidth(g,second,durationFont))>space-2
-                ?shortDuration:durationFont;
+            int end=Math.Min(barLeft-3-padding,x+202+padding*3);
+            int gap=Math.Max(3,TextWidth(g," ",small));
+            int labelWidth=TextWidth(g,CurrentEstimate,small);
+            int headingWidth=61+padding/3;
+            int available=end-x-5-headingWidth-labelWidth-gap;
+            int durationWidth=TextWidth(g,"23h59m",durationFont)+2;
+            Font digits=available<durationWidth?shortDuration:durationFont;
+            int space=Math.Min(available,durationWidth);
+            int timeX=end-space;
+            int labelX=timeX-labelWidth-gap;
+            int forecastX=labelX-headingWidth;
+            Label(g,Forecast,small,ink,forecastX,HeaderCenter-15,52,30);
+            Fill(g,edge,(forecastX+48+labelX)/2,HeaderCenter-16,1,32,.5f);
             Label(g,CurrentEstimate,small,muted,labelX,HeaderCenter-20,timeX-labelX,19);
             Label(g,SingleEstimate,small,muted,labelX,HeaderCenter+1,timeX-labelX,19);
-            Label(g,first,digits,first=="—"?muted:accent,timeX,HeaderCenter-20,space,19,TextFormatFlags.Right);
-            Label(g,second,digits,second=="—"?muted:accent,timeX,HeaderCenter+1,space,19,TextFormatFlags.Right);
+            Label(g,first,digits,first=="—"?muted:accent,timeX,HeaderCenter-20,space,19);
+            Label(g,second,digits,second=="—"?muted:accent,timeX,HeaderCenter+1,space,19);
         } else if (realtime.Checked || fiveDay.Checked) {
-            int timeX=(x+barLeft-114)/2;
+            int forecastX=Math.Min((x+barLeft-114)/2+11,barLeft-112);
             string time=paintedLive??paintedFiveDay;
-            Label(g,Forecast,small,muted,timeX,HeaderCenter-9,54,18);
-            Label(g,time,durationFont,time=="—"?muted:accent,timeX+56,HeaderCenter-9,58,18);
+            Label(g,Forecast,small,muted,forecastX,HeaderCenter-9,52,18);
+            Label(g,time,durationFont,time=="—"?muted:accent,forecastX+52,HeaderCenter-9,58,18);
         }
     }
     void DrawNameHeader(Graphics g)
@@ -1899,7 +2077,7 @@ class FloatingWindow : Form
         float hot=sortHover.Value,slide=tab.Value;
         bool down=pressed==3 && hover==3;
         if (hot>0 || down)
-            Fill(g,Color.FromArgb(down?220:(int)(130*hot),209,224,247),x,ColumnCenter-12,sortWidth,24,6);
+            Fill(g,Color.FromArgb(down?220:(int)(130*hot),darkMode?edge:Color.FromArgb(209,224,247)),x,ColumnCenter-12,sortWidth,24,6);
         var tone=Color.FromArgb((int)(muted.R+(accent.R-muted.R)*hot),
             (int)(muted.G+(accent.G-muted.G)*hot),(int)(muted.B+(accent.B-muted.B)*hot));
         int y=ColumnCenter-10+(down?1:0), shift=(int)Math.Round(20*slide);
@@ -1928,7 +2106,7 @@ class FloatingWindow : Form
         if (glow.Value>0) {
             bool down=pressed==lastButton && hover==pressed;
             int inset=down?2:0;
-            var tint=lastButton==2 ? Color.MistyRose : down ? edge : Color.FromArgb(232,237,243);
+            var tint=lastButton==2 ? (darkMode?Color.FromArgb(102,50,60):Color.MistyRose) : down ? edge : track;
             Fill(g,Color.FromArgb((int)(255*glow.Value),tint),center-14+inset,HeaderCenter-14+inset,28-2*inset,28-2*inset,5);
         }
         using (var pen=new Pen(muted,Math.Max(1,scale*1.3f))) {
@@ -1957,9 +2135,9 @@ class FloatingWindow : Form
         Label(g,"周占比 (%)",small,muted,shareLeft+2,ColumnCenter-15,shareWidth-8,30,TextFormatFlags.Right);
         Label(g,LiveRate+"(%/h)",small,muted,rateLeft+2,ColumnCenter-17,rateWidth-8,17,TextFormatFlags.Right);
         string total=HasQuota ? activeRateText : "—";
-        Label(g,"合计 "+total,compactNumber,Color.FromArgb(19,116,106),rateLeft+2,ColumnCenter+1,rateWidth-8,16,TextFormatFlags.Right);
+        Label(g,"合计 "+total,compactNumber,totalInk,rateLeft+2,ColumnCenter+1,rateWidth-8,16,TextFormatFlags.Right);
         Label(g,"累计均速(%/h)",small,muted,lifetimeLeft+2,ColumnCenter-15,lifetimeWidth-8,30,TextFormatFlags.Right);
-        using (var line=new Pen(Color.FromArgb(232,235,239))) g.DrawLine(line,P(16),P(Start-3),P(widthDip-16),P(Start-3));
+        using (var line=new Pen(rule)) g.DrawLine(line,P(16),P(Start-3),P(widthDip-16),P(Start-3));
         if (note!="") {
             Label(g,note,body,muted,10,Start,widthDip-20,34,TextFormatFlags.HorizontalCenter);
             return;
@@ -1974,21 +2152,22 @@ class FloatingWindow : Form
             if (slide>.83f) {
                 DateTime local=Local(r.Time);
                 int fade=(int)(Math.Min(1,(1-slide)*6)*128);
-                var tone=Color.FromArgb(muted.R+fade,muted.G+fade,muted.B+fade);
+                var tone=Color.FromArgb(muted.R+(BackColor.R-muted.R)*fade/128,
+                    muted.G+(BackColor.G-muted.G)*fade/128,muted.B+(BackColor.B-muted.B)*fade/128);
                 Label(g,local.ToString(local.Date==DateTime.Today ? "HH:mm" : "MM/dd"),small,tone,x,y,43,Step);
             }
             x+=(int)Math.Round(45*slide);
             Label(g,ShortName(r.Name),body,ink,x,y,shareLeft-x-8,Step);
-            MetricBar(g,29,y,shareLeft-37,Math.Min(1,r.ThisWeek/100),Color.FromArgb(143,132,208));
-            MetricCell(g,Share(r,unit:""),shareLeft,y,shareWidth,Math.Min(1,r.Percent/100),Color.FromArgb(80,137,223));
+            MetricBar(g,29,y,shareLeft-37,Math.Min(1,r.ThisWeek/100),weekBar);
+            MetricCell(g,Share(r,unit:""),shareLeft,y,shareWidth,Math.Min(1,r.Percent/100),shareBar);
             double relativeRate=peakRate>0 ? r.PerHour/peakRate : 0;
-            MetricCell(g,Rate(r,unit:""),rateLeft,y,rateWidth,relativeRate,Color.FromArgb(37,156,147));
+            MetricCell(g,Rate(r,unit:""),rateLeft,y,rateWidth,relativeRate,rateBar);
             double relativeLifetime=peakLifetime>0 ? r.LifetimeRate/peakLifetime : 0;
-            MetricCell(g,Rate(r,true,""),lifetimeLeft,y,lifetimeWidth,relativeLifetime,Color.FromArgb(115,130,156));
+            MetricCell(g,Rate(r,true,""),lifetimeLeft,y,lifetimeWidth,relativeLifetime,lifetimeBar);
         }
         if (rows.Count>visible) {
             bool hot=grip==64 || dragging==64;
-            Fill(g,hot?muted:Color.FromArgb(190,197,207),widthDip-(hot?12:11),ThumbTop,hot?5:3,ThumbHeight,1.5f);
+            Fill(g,hot?muted:(darkMode?Color.FromArgb(98,112,133):Color.FromArgb(190,197,207)),widthDip-(hot?12:11),ThumbTop,hot?5:3,ThumbHeight,1.5f);
         }
     }
     void Divider(Graphics g,int x,int code)
@@ -2117,8 +2296,8 @@ class FloatingWindow : Form
         if (hit==0 && HasQuota) text=HeaderHint();
         if (hit==3) text=byTime?"最近活跃的对话在前。点击改按累计周占比排序。":"累计周占比从高到低。点击改按最近活动时间排序。";
         if (hit==4) text="紫条表示本轮周额度占比，满格为一周额度。";
-        if (hit==1) text=!tray.Visible ? "最小化到任务栏" : ballOnMinimize.Checked ? "最小化并显示悬浮球" : "最小化到托盘";
-        if (hit==2) text=tray.Visible?"隐藏到托盘":"退出程序";
+        if (hit==1) text=!tray.Visible ? "最小化到任务栏" : ballWhenHidden.Checked ? "最小化并显示悬浮球" : "最小化到托盘";
+        if (hit==2) text=tray.Visible?"收进托盘":"退出程序";
         if (hit==6) text="菜单";
         if (hit==7) text="切换为悬浮球";
         if (hit==5) text="周占比跨周累加，蓝条满格代表一周额度。";
@@ -2137,7 +2316,8 @@ class FloatingWindow : Form
                     (int)total.TotalHours,total.Minutes,total.Seconds,Rate(r,true));
         }
         if (grip==16 || grip==32 || grip==128) text="拖动调整列宽";
-        tip.OwnerDraw=hit==0 && HasQuota && (realtime.Checked || fiveDay.Checked);
+        forecastTip=hit==0 && HasQuota && (realtime.Checked || fiveDay.Checked);
+        tip.OwnerDraw=forecastTip || darkMode;
         if (tip.GetToolTip(this)!=text) tip.SetToolTip(this,text);
     }
     protected override void OnMouseLeave(EventArgs e) { if (dragging==0) Track(new Point(-1,-1),false); }

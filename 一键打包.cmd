@@ -15,7 +15,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -Command ^
   "if($LASTEXITCODE -ne 0){throw '编译失败，请按上面的行号修正源码。'};" ^
   "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
   "$z=[IO.Compression.ZipFile]::Open($zip,'Create'); try {" ^
-  "foreach($p in @($app,'CodexMeter.cs','CodexMeter.ico','readme.md','LICENSE','docs/images/panel.png','docs/images/ball.gif',$env:METER_BUILD)){" ^
+  "foreach($p in @($app,'CodexMeter.cs','CodexMeter.ico','readme.md','LICENSE','docs/images/panel.png','docs/images/panel-dark.png','docs/images/ball.gif',$env:METER_BUILD)){" ^
   "$file=Get-Item -LiteralPath $p; $name=if($p.StartsWith('docs/')){$p}else{$file.Name};" ^
   "[void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z,$file.FullName,('CodexMeter/'+$name))" ^
   "}}finally{$z.Dispose()};" ^
