@@ -465,6 +465,7 @@ sealed class UsageBall : LayerWindow
     bool dragged;
     Glide focus;
     double remaining=-2,rate=-1;
+    bool showPercent=true, animateWaves=true;
     readonly Timer motion=new Timer { Interval=80 };
     readonly System.Drawing.Drawing2D.GraphicsPath disk=new System.Drawing.Drawing2D.GraphicsPath();
     readonly PointF[] wave=new PointF[27];
@@ -494,36 +495,42 @@ sealed class UsageBall : LayerWindow
         return rate.ToString(rate<10 ? "0.##" : rate<100 ? "0.#" : "0");
     }
 
+    public void SetDisplay(bool percent,bool waves)
+    {
+        showPercent=percent;
+        animateWaves=waves;
+        MakeFace();
+        Render();
+        Schedule();
+    }
+
     void MakeFace()
     {
         using (var g=Graphics.FromImage(face)) {
             g.Clear(Color.Transparent);
             g.ScaleTransform(scale,scale);
             g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            if (rate==0) {
-                g.TranslateTransform(26,26);
-                g.RotateTransform(45);
-                using (var path=new System.Drawing.Drawing2D.GraphicsPath())
-                using (var fill=new SolidBrush(Color.FromArgb(69,83,93))) {
-                    path.AddArc(-7,-7,6,6,180,90);
-                    path.AddArc(1,-7,6,6,270,90);
-                    path.AddArc(1,1,6,6,0,90);
-                    path.AddArc(-7,1,6,6,90,90);
-                    path.CloseFigure();
-                    g.FillPath(fill,path);
-                }
-                return;
-            }
-            string text=RateText(rate);
+            string primary=showPercent ? (remaining<0 ? "—" : remaining.ToString("0.#")+"%") : RateText(rate);
+            string secondary=showPercent ? RateText(rate)+"%/h" : "%/h";
             g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            using(var digits=new Font("Segoe UI Semibold",text.Length>3?14:16,GraphicsUnit.Pixel))
-            using(var unit=new Font("Segoe UI",10,GraphicsUnit.Pixel))
+            using(var digits=new Font("Segoe UI Semibold",primary.Length<=3?15:primary.Length==4?14:12,GraphicsUnit.Pixel))
+            using(var unit=new Font("Segoe UI Semibold",secondary.Length<=6?9.5f:9,GraphicsUnit.Pixel))
             using(var fmt=new StringFormat { Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center })
-            using(var shadow=new SolidBrush(Color.FromArgb(125,2,10,18))) {
-                g.DrawString(text,digits,shadow,new PointF(26,22.5f),fmt);
-                g.DrawString(text,digits,Brushes.White,new PointF(26,21.5f),fmt);
-                g.DrawString("%/h",unit,shadow,new PointF(26,35.5f),fmt);
-                g.DrawString("%/h",unit,Brushes.White,new PointF(26,34.5f),fmt);
+            using(var shadow=new SolidBrush(Color.FromArgb(155,0,10,25))) {
+                float y=rate<0?26:21;
+                if (showPercent || rate!=0) {
+                    g.DrawString(primary,digits,shadow,new PointF(26,y+1),fmt);
+                    g.DrawString(primary,digits,Brushes.White,new PointF(26,y),fmt);
+                }
+                if (rate>0) {
+                    g.DrawString(secondary,unit,shadow,new PointF(26,34.5f),fmt);
+                    g.DrawString(secondary,unit,Brushes.White,new PointF(26,33.5f),fmt);
+                } else if (rate==0) {
+                    g.TranslateTransform(26,showPercent?34:26);
+                    g.RotateTransform(45);
+                    int r=showPercent?3:6;
+                    using(var fill=new SolidBrush(Color.FromArgb(137,155,173))) g.FillRectangle(fill,-r,-r,2*r,2*r);
+                }
             }
         }
     }
@@ -538,7 +545,7 @@ sealed class UsageBall : LayerWindow
             // 10%/h 对应半高，平方根压缩量程，使低速和高速仍可区分。
             drawing.SetClip(disk);
             double level=46-40/(1+Math.Sqrt(10/rate));
-            double phase=System.Diagnostics.Stopwatch.GetTimestamp()*(2*Math.PI/System.Diagnostics.Stopwatch.Frequency);
+            double phase=animateWaves ? System.Diagnostics.Stopwatch.GetTimestamp()*(2*Math.PI/System.Diagnostics.Stopwatch.Frequency) : 0;
             for (int k=0;k<3;k++) {
                 double shift=phase*(k==0?.24:k==1?-.31:.38)+k*2.1;
                 for (int i=0;i<=24;i++) {
@@ -574,7 +581,7 @@ sealed class UsageBall : LayerWindow
     void Schedule()
     {
         motion.Interval=focus.Moving ? 15 : 80;
-        motion.Enabled=Visible && (focus.Moving || rate>0);
+        motion.Enabled=Visible && (focus.Moving || (animateWaves && rate>0));
     }
     protected override void OnMouseEnter(EventArgs e)
     {
@@ -610,6 +617,7 @@ sealed class UsageBall : LayerWindow
     }
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        base.OnMouseDown(e);
         if (e.Button!=MouseButtons.Left) return;
         Capture=true; dragged=false; press=Cursor.Position; origin=Location;
         focus.Set(-1,true); Render(); Schedule();
@@ -659,17 +667,19 @@ class FloatingWindow : Form
     Rectangle startBounds, workArea;
     Point dragOrigin;
     readonly float scale;
-    readonly Font body, small, number, compactNumber, title, value;
+    readonly Font body, small, number, compactNumber, title, value, durationFont;
     readonly Color ink=Color.FromArgb(31,35,43), muted=Color.FromArgb(98,106,119),
         accent=Color.FromArgb(42,104,209), green=Color.FromArgb(20,158,99),
         faint=Color.FromArgb(243,245,248), edge=Color.FromArgb(218,222,229);
     readonly ToolTip tip=new ToolTip { ShowAlways=true, InitialDelay=350, ReshowDelay=60, AutoPopDelay=15000 };
     readonly Timer timer=new Timer();
     readonly NotifyIcon tray=new NotifyIcon();
-    readonly ToolStripMenuItem ballOnMinimize=new ToolStripMenuItem("最小化时显示悬浮球") { CheckOnClick=true };
+    readonly ToolStripMenuItem ballOnMinimize;
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly Meter meter;
     readonly UsageBall ball;
+    readonly Timer hoverDelay=new Timer { Interval=320 };
+    LayerWindow details;
     readonly Bitmap mark;
     Rectangle? expandedAt;
     readonly string startup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"CodexMeter.lnk");
@@ -726,30 +736,28 @@ class FloatingWindow : Form
         tray.Icon=Icon;
         tray.Text=Caption;
         var expand=menu.Items.Add("显示面板",null,delegate { RestorePanel(); });
-        var keep=new ToolStripMenuItem("收进托盘") { CheckOnClick=true };
-        tray.Visible=keep.Checked=!Equals(Registry.GetValue(Preferences,"KeepInTray",1),0);
-        ballOnMinimize.Enabled=keep.Checked;
-        ballOnMinimize.Checked=!Equals(Registry.GetValue(Preferences,"BallOnMinimize",1),0);
-        ballOnMinimize.Click+=delegate { SaveChoice("BallOnMinimize",ballOnMinimize.Checked); };
+        var settings=new ToolStripMenuItem("设置");
+        menu.Items.Add(settings);
+        var percent=Option("悬浮球显示剩余百分比","ShowBallPercent");
+        var waves=Option("悬浮球波浪动画","AnimateWaves");
+        var keep=Option("收进托盘","KeepInTray");
+        ballOnMinimize=Option("最小化时显示悬浮球","BallOnMinimize");
+        tray.Visible=ballOnMinimize.Enabled=keep.Checked;
         keep.Click+=delegate {
             if (!keep.Checked && !Visible && !ball.Visible) RestorePanel();
             tray.Visible=ballOnMinimize.Enabled=keep.Checked;
             if (tray.Visible) UpdateTray();
-            SaveChoice("KeepInTray",keep.Checked);
         };
-        menu.Items.Add(keep);
-        menu.Items.Add(ballOnMinimize);
-        menu.Items.Add(new ToolStripSeparator());
         var autostart=new ToolStripMenuItem("开机自启");
         autostart.Click+=delegate { ToggleStartup(); };
-        menu.Items.Add(autostart);
+        settings.DropDownItems.AddRange(new ToolStripItem[] {
+            percent,waves,new ToolStripSeparator(),keep,ballOnMinimize,autostart
+        });
+        settings.DropDownOpening+=delegate { autostart.Checked=StartupHere(); };
         menu.Items.Add("退出",null,delegate { exiting=true; Close(); });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripLabel("By Yjiae") { ForeColor=muted, Padding=new Padding(0,3,0,3) });
-        menu.Opening+=delegate {
-            expand.Visible=!Visible;
-            autostart.Checked=StartupHere();
-        };
+        menu.Opening+=delegate { expand.Visible=!Visible; };
         tray.ContextMenuStrip=ContextMenuStrip=menu;
         tray.MouseClick+=delegate(object sender,MouseEventArgs e) {
             if (e.Button==MouseButtons.Left) RestorePanel();
@@ -766,7 +774,18 @@ class FloatingWindow : Form
         compactNumber=Face("Segoe UI",11,false);
         title=Face("Microsoft YaHei UI",13,false);
         value=Face("Segoe UI Semibold",20,false);
+        durationFont=Face("Segoe UI",13,true);
         ball=new UsageBall(scale,RestorePanel) { ContextMenuStrip=menu };
+        EventHandler displayChanged=delegate { ball.SetDisplay(percent.Checked,waves.Checked); };
+        percent.Click+=displayChanged;
+        waves.Click+=displayChanged;
+        ball.SetDisplay(percent.Checked,waves.Checked);
+        hoverDelay.Tick+=delegate { ShowDetails(); };
+        ball.MouseEnter+=delegate { if (!ball.Capture) hoverDelay.Start(); };
+        ball.MouseLeave+=delegate { HideDetails(); };
+        ball.MouseDown+=delegate { HideDetails(); };
+        ball.VisibleChanged+=delegate { if (!ball.Visible) HideDetails(); };
+        menu.Opening+=delegate { HideDetails(); };
         var area=Screen.PrimaryScreen.WorkingArea;
         ResizeRows(1);
         Location=new Point(area.Right-Width-P(22),area.Top+P(46));
@@ -784,15 +803,23 @@ class FloatingWindow : Form
             }
         };
         FormClosed+=delegate {
+            HideDetails();
             tray.Visible=false; tray.Dispose(); ball.Dispose(); menu.Dispose(); mark.Dispose();
+            hoverDelay.Dispose();
             timer.Dispose(); feedback.Dispose(); tip.Dispose();
-            foreach (var f in new[]{body,small,number,compactNumber,title,value}) f.Dispose();
+            foreach (var f in new[]{body,small,number,compactNumber,title,value,durationFont}) f.Dispose();
         };
     }
-    static void SaveChoice(string key,bool enabled)
+    static ToolStripMenuItem Option(string label,string key)
     {
-        try { Registry.SetValue(Preferences,key,enabled?1:0); }
-        catch (Exception ex) { MessageBox.Show("本次设置已生效，但无法保存。\n"+ex.Message,Caption); }
+        var item=new ToolStripMenuItem(label) {
+            CheckOnClick=true, Checked=!Equals(Registry.GetValue(Preferences,key,1),0)
+        };
+        item.Click+=delegate {
+            try { Registry.SetValue(Preferences,key,item.Checked?1:0); }
+            catch (Exception ex) { MessageBox.Show("本次设置已生效，但无法保存。\n"+ex.Message,Caption); }
+        };
+        return item;
     }
     bool StartupHere()
     {
@@ -822,25 +849,103 @@ class FloatingWindow : Form
             MessageBox.Show("无法更改开机自启。\n"+ex.Message,Caption,MessageBoxButtons.OK,MessageBoxIcon.Warning);
         }
     }
+    bool HasQuota { get { return reset!=0 && !note.StartsWith("暂时"); } }
+    double Remaining { get { return Math.Max(0,Math.Min(100,100-used)); } }
+    string Estimate()
+    {
+        if (!HasQuota) return "—";
+        if (Remaining==0) return "0m";
+        if (activeRate<=0) return "—";
+        double minutes=Remaining*60/activeRate;
+        if (minutes<1) return "<1m";
+        if (minutes>=1440000) return ">999d";
+        int n=(int)Math.Round(minutes);
+        if (n<60) return n+"m";
+        if (n<1440) return n/60+"h"+(n%60==0?"":" "+n%60+"m");
+        int hours=(int)Math.Round(minutes/60);
+        return hours/24+"d"+(hours%24==0?"":" "+hours%24+"h");
+    }
+    string EstimateHint()
+    {
+        if (Remaining==0) return "本周额度已用尽";
+        if (activeRate<=0) return "当前合计均速为零，暂无法估算";
+        return "可用 "+Estimate()+EstimateNote();
+    }
+    string EstimateNote()
+    {
+        bool earlier=Remaining*3600/activeRate>reset-(DateTime.UtcNow-Meter.Epoch).TotalSeconds;
+        return earlier?"（额度将先重置）":"（按当前合计均速估算）";
+    }
     void UpdateTray(bool prepareBall=false)
     {
-        bool valid=reset!=0 && !note.StartsWith("暂时");
-        var running=rows.Where(r=>r.Active).OrderByDescending(r=>r.PerHour).ToList();
-        double left=Math.Max(0,Math.Min(100,100-used));
+        bool valid=HasQuota;
         string text=valid ? String.Format("本周剩余 {0:0.#}%   已用 {1:0.#}%\n{2} 个运行中   近期均速合计 {3}%/h\n{4:MM/dd HH:mm} 重置",
-            left,used,running.Count,activeRateText,Local(reset)) : Caption+"\n"+note;
+            Remaining,used,rows.Count(r=>r.Active),activeRateText,Local(reset)) : Caption+"\n"+note;
         if (tray.Text!=text) tray.Text=text;
-        if (ball.Visible || prepareBall) {
-            if (valid && running.Count>0) {
-                text+="\n";
-                foreach (var r in running.Take(8)) {
-                    string title=ShortName(r.Name);
-                    text+="\n"+(title.Length>24 ? title.Substring(0,23)+"…" : title)+"    "+Rate(r);
-                }
-                if (running.Count>8) text+="\n另有 "+(running.Count-8)+" 个对话正在运行";
+        if (ball.Visible || prepareBall) ball.RefreshValue(valid?Remaining:-1,valid?activeRate:-1);
+        if (details!=null) ShowDetails();
+    }
+    void HideDetails()
+    {
+        hoverDelay.Stop();
+        if (details!=null) { details.Close(); details=null; }
+    }
+    void ShowDetails()
+    {
+        hoverDelay.Stop();
+        if (!ball.Visible || ball.Capture || menu.Visible || switching) return;
+        var running=rows.Where(r=>r.Active).OrderByDescending(r=>r.PerHour).ToList();
+        var area=Screen.FromControl(ball).WorkingArea;
+        int n=HasQuota?Math.Min(running.Count,8):0;
+        int h=!HasQuota?70:n==0?139:154+26*(n+(running.Count>n?1:0));
+        var size=new Size(P(312),P(h));
+        if (details!=null && details.Size!=size) HideDetails();
+        if (details==null) details=new LayerWindow(size);
+        int x=Math.Max(area.Left,Math.Min(area.Right-size.Width,ball.Left+(ball.Width-size.Width)/2));
+        int y=ball.Bottom+size.Height<=area.Bottom?ball.Bottom:ball.Top-size.Height;
+        if (y<area.Top) {
+            x=ball.Right+size.Width<=area.Right?ball.Right:ball.Left-size.Width;
+            y=Math.Max(area.Top,Math.Min(area.Bottom-size.Height,ball.Top));
+        }
+        details.Location=new Point(x,y);
+        PaintDetails(details,running);
+        if (!details.Visible) details.Show();
+        details.Present();
+    }
+    void PaintDetails(LayerWindow card,List<Row> running)
+    {
+        var g=card.drawing;
+        g.Clear(Color.Transparent);
+        g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        float h=card.Height/scale;
+        for (int i=9;i>0;i--)
+            Fill(g,Color.FromArgb(3+(9-i)*2,24,42,66),10-i,12-i,292+2*i,h-21+2*i,12+i);
+        Fill(g,Color.White,10,9,292,h-21,12);
+        using(var dark=new SolidBrush(ink))
+        using(var grey=new SolidBrush(muted))
+        using(var heading=Face("Microsoft YaHei UI",15,true))
+        using(var line=new StringFormat { FormatFlags=StringFormatFlags.NoWrap, Trimming=StringTrimming.EllipsisCharacter })
+        using(var right=new StringFormat { Alignment=StringAlignment.Far, FormatFlags=StringFormatFlags.NoWrap }) {
+            if (!HasQuota) { g.DrawString(note,body,grey,P(25),P(24)); return; }
+            g.DrawString(String.Format("本周剩余 {0:0.#}%    已用 {1:0.#}%",Remaining,used),heading,dark,P(25),P(21));
+            if (Remaining>0 && activeRate>0) {
+                string time=Estimate();
+                g.DrawString("可用",body,dark,P(25),P(49));
+                g.DrawString(time,durationFont,dark,P(58),P(49));
+                float end=P(58)+g.MeasureString(time,durationFont).Width;
+                g.DrawString(EstimateNote(),body,dark,end,P(49));
+            } else g.DrawString(EstimateHint(),body,dark,P(25),P(49));
+            g.DrawString(running.Count+" 个运行中    近期均速合计 "+activeRateText+"%/h",body,dark,P(25),P(73));
+            g.DrawString(Local(reset).ToString("MM/dd HH:mm")+" 重置",body,grey,P(25),P(97));
+            if (running.Count==0) return;
+            using(var border=new Pen(edge,scale)) g.DrawLine(border,P(28),P(126),P(284),P(126));
+            int y=138;
+            foreach (var r in running.Take(8)) {
+                g.DrawString(ShortName(r.Name),body,dark,new RectangleF(P(25),P(y),P(177),P(23)),line);
+                g.DrawString(Rate(r),body,grey,new RectangleF(P(199),P(y),P(88),P(23)),right);
+                y+=26;
             }
-            if (tip.GetToolTip(ball)!=text) tip.SetToolTip(ball,text);
-            ball.RefreshValue(valid?left:-1,valid?activeRate:-1);
+            if (running.Count>8) g.DrawString("另有 "+(running.Count-8)+" 个对话正在运行",small,grey,P(25),P(y));
         }
     }
     void MinimizePanel()
@@ -880,7 +985,7 @@ class FloatingWindow : Form
 
         switching=true;
         ClearFeedback();
-        tip.Hide(ball);
+        HideDetails();
         if (compact) UpdateTray(true);
         var bounds=Rectangle.Union(Bounds,ball.Bounds);
         var panel=new Bitmap(Width,Height,PixelFormat.Format24bppRgb);
@@ -1153,14 +1258,17 @@ class FloatingWindow : Form
         g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
         g.DrawImage(mark,new Rectangle(P(15),P(12),P(22),P(22)));
         Label(g,"本周已用",title,ink,45,8,60,30);
-        Label(g,reset==0?"—":used.ToString("0.#")+"%",value,ink,106,7,65,31);
+        Label(g,HasQuota?used.ToString("0.#")+"%":"—",value,ink,106,7,60,31);
         int live=rows.Count(r=>r.Active);
+        int timeX=Math.Min(barLeft-88,262);
+        bool full=timeX>=(live<10?239:246);
         if (live>0) {
-            bool full=widthDip>=396;
-            int left=full?181:barLeft-37;
-            Fill(g,green,left,20,6,6,3);
-            Label(g,full?live+" 个运行中":live.ToString(),small,muted,left+12,9,full?72:25,28);
+            Fill(g,green,165,20,6,6,3);
+            Label(g,full?"运行中 "+live:live.ToString(),small,muted,177,9,full?timeX-181:23,28);
         }
+        Label(g,"可用",small,muted,timeX,9,28,28);
+        string estimate=Estimate();
+        Label(g,estimate,durationFont,estimate=="—"?muted:accent,timeX+30,9,57,28);
         int center=barLeft+(lastButton==6?16:lastButton==7?48:lastButton==1?80:112);
         if (glow.Value>0) {
             bool down=pressed==lastButton && hover==pressed;
@@ -1200,7 +1308,7 @@ class FloatingWindow : Form
         Divider(g,lifetimeLeft,128);
         Label(g,"周占比 (%)",small,muted,shareLeft+4,52,shareWidth-12,30,TextFormatFlags.Right);
         Label(g,"近期均速 (%/h)",small,muted,rateLeft+4,51,rateWidth-12,17,TextFormatFlags.Right);
-        string total=reset!=0 && !note.StartsWith("暂时") ? activeRateText : "—";
+        string total=HasQuota ? activeRateText : "—";
         Label(g,"合计 "+total,compactNumber,Color.FromArgb(19,116,106),rateLeft+4,67,rateWidth-12,16,TextFormatFlags.Right);
         Label(g,"累计均速 (%/h)",small,muted,lifetimeLeft+4,52,lifetimeWidth-12,30,TextFormatFlags.Right);
         using (var line=new Pen(Color.FromArgb(232,235,239))) g.DrawLine(line,P(16),P(85),P(widthDip-16),P(85));
@@ -1352,7 +1460,7 @@ class FloatingWindow : Form
         } else if (!refresh) return;
         Cursor=IsButton(hit) ? Cursors.Hand : Cursors.Default;
         string text="";
-        if (hit==0 && reset!=0) text=Local(reset).ToString("M 月 d 日 HH:mm")+" 重置 · 拖动可移动";
+        if (hit==0 && HasQuota) text=EstimateHint()+"\n"+Local(reset).ToString("M 月 d 日 HH:mm")+" 重置 · 拖动可移动";
         if (hit==3) text="按对话跨周累计消耗从高到低";
         if (hit==4) text="按最近活动时间排序";
         if (hit==1) text=!tray.Visible ? "最小化到任务栏" : ballOnMinimize.Checked ? "最小化到托盘并显示悬浮球" : "最小化到系统托盘";
