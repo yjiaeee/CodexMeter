@@ -150,6 +150,7 @@ class Meter
     public const double LowBalance=10; // 低于该剩余百分比时只参考运行中对话。
     long forecastMinute=-1;
     public double ForecastRate { get; private set; }
+    public double SingleRate { get; private set; }
     const int ResetTolerance=120; // 同一额度周期的重置时间可能相差数秒。
     readonly List<QuotaCycle> cycles=new List<QuotaCycle>();
     long checkedAt;
@@ -338,7 +339,7 @@ class Meter
         if (latest!=current) {
             current=latest;
             forecastMinute=-1;
-            ForecastRate=0;
+            ForecastRate=SingleRate=0;
         }
         if (current==null) return new List<Row>();
 
@@ -387,11 +388,20 @@ class Meter
             }
             item.Time=Math.Max(item.Time,c.LastActivity);
         }
-        var result=grouped.Values.Where(r=>r.Tokens>0 || r.Active).ToList();
-        foreach (var r in result) {
-            r.ThisWeek=current.Share(r.Cost);
+        var result=new List<Row>();
+        double percent=0,seconds=0;
+        foreach (var r in grouped.Values) {
             r.Measure(Reset-Week,now);
+            // 各主对话分别累计运行时长，历史样本不限于本周列表。
+            if (r.Percent>0 && r.TotalSeconds>0) {
+                percent+=r.Percent;
+                seconds+=r.TotalSeconds;
+            }
+            if (r.Tokens==0 && !r.Active) continue;
+            r.ThisWeek=current.Share(r.Cost);
+            result.Add(r);
         }
+        SingleRate=seconds>0 ? percent*3600/seconds : 0;
         UpdateForecast(result,trend,now/60);
         return result;
     }
@@ -709,7 +719,7 @@ class FloatingWindow : Form
     readonly ToolTip tip=new ToolTip { ShowAlways=true, InitialDelay=350, ReshowDelay=60, AutoPopDelay=15000 };
     readonly Timer timer=new Timer();
     readonly NotifyIcon tray=new NotifyIcon();
-    readonly ToolStripMenuItem ballOnMinimize;
+    readonly ToolStripMenuItem ballOnMinimize,realtime;
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly Meter meter;
     readonly UsageBall ball;
@@ -723,7 +733,7 @@ class FloatingWindow : Form
     readonly Timer feedback=new Timer { Interval=15 };
     Glide glow, rowTop, rowLight, tab, scroll;
     bool byTime,switching,capturing,restoring,exiting;
-    double used,peakRate,peakLifetime,activeRate,forecastRate;
+    double used,peakRate,peakLifetime,activeRate,forecastRate,singleRate;
     string activeRateText="—";
     long reset;
     string note="正在读取本周用量…";
@@ -773,6 +783,12 @@ class FloatingWindow : Form
         var expand=menu.Items.Add("显示面板",null,delegate { RestorePanel(); });
         var settings=new ToolStripMenuItem("设置");
         menu.Items.Add(settings);
+        realtime=Option("实时预计","RealtimeEstimate",false);
+        realtime.ToolTipText="默认按单对话历史均速估算，开启后按当前消耗趋势估算";
+        realtime.Click+=delegate {
+            Invalidate();
+            if (tray.Visible || ball.Visible) UpdateTray();
+        };
         var percent=Option("悬浮球显示剩余百分比","ShowBallPercent");
         var waves=Option("悬浮球波浪动画","AnimateWaves");
         var keep=Option("收进托盘","KeepInTray");
@@ -786,7 +802,7 @@ class FloatingWindow : Form
         var autostart=new ToolStripMenuItem("开机自启");
         autostart.Click+=delegate { ToggleStartup(); };
         settings.DropDownItems.AddRange(new ToolStripItem[] {
-            percent,waves,new ToolStripSeparator(),keep,ballOnMinimize,autostart
+            realtime,new ToolStripSeparator(),percent,waves,new ToolStripSeparator(),keep,ballOnMinimize,autostart
         });
         settings.DropDownOpening+=delegate { autostart.Checked=StartupHere(); };
         menu.Items.Add("退出",null,delegate { exiting=true; Close(); });
@@ -845,10 +861,11 @@ class FloatingWindow : Form
             foreach (var f in new[]{body,small,number,compactNumber,title,value,durationFont}) f.Dispose();
         };
     }
-    static ToolStripMenuItem Option(string label,string key)
+    static ToolStripMenuItem Option(string label,string key,bool defaultOn=true)
     {
+        int initial=defaultOn?1:0;
         var item=new ToolStripMenuItem(label) {
-            CheckOnClick=true, Checked=!Equals(Registry.GetValue(Preferences,key,1),0)
+            CheckOnClick=true, Checked=!Equals(Registry.GetValue(Preferences,key,initial)??initial,0)
         };
         item.Click+=delegate {
             try { Registry.SetValue(Preferences,key,item.Checked?1:0); }
@@ -886,12 +903,13 @@ class FloatingWindow : Form
     }
     bool HasQuota { get { return reset!=0 && !note.StartsWith("暂时"); } }
     double Remaining { get { return Math.Max(0,Math.Min(100,100-used)); } }
+    double EstimateRate { get { return realtime.Checked ? forecastRate : singleRate; } }
     string Estimate()
     {
-        if (!HasQuota || !rows.Any(r=>r.Active)) return "—";
+        if (!HasQuota) return "—";
         if (Remaining==0) return "0m";
-        if (forecastRate<=0) return "—";
-        double minutes=Remaining*60/forecastRate;
+        if (EstimateRate<=0) return "—";
+        double minutes=Remaining*60/EstimateRate;
         if (minutes*60>=reset-(DateTime.UtcNow-Meter.Epoch).TotalSeconds) return "至重置";
         if (minutes<1) return "<1m";
         int n=(int)Math.Round(minutes);
@@ -903,14 +921,15 @@ class FloatingWindow : Form
     string EstimateHint()
     {
         if (Remaining==0) return "本周额度已用尽";
-        if (!rows.Any(r=>r.Active)) return "暂无运行中的对话";
-        if (forecastRate<=0) return "暂无可用的消耗记录";
+        if (realtime.Checked && !rows.Any(r=>r.Active)) return "暂无运行中的对话";
+        if (EstimateRate<=0) return realtime.Checked?"暂无可用的消耗记录":"暂无单对话历史用量";
         string time=Estimate();
         return (time=="至重置"?"可用":"可用 ")+time+EstimateNote();
     }
     string EstimateNote()
     {
-        return Remaining<Meter.LowBalance?"（按当前合计均速估算）":"（按近期消耗趋势估算）";
+        if (!realtime.Checked) return "（按单对话历史均速估算）";
+        return Remaining<Meter.LowBalance?"（按当前合计均速估算）":"（按趋势估算）";
     }
     void UpdateTray(bool prepareBall=false)
     {
@@ -964,7 +983,7 @@ class FloatingWindow : Form
         using(var right=new StringFormat { Alignment=StringAlignment.Far, FormatFlags=StringFormatFlags.NoWrap }) {
             if (!HasQuota) { g.DrawString(note,body,grey,P(25),P(24)); return; }
             g.DrawString(String.Format("本周剩余 {0:0.#}%    已用 {1:0.#}%",Remaining,used),heading,dark,P(25),P(21));
-            if (Remaining>0 && forecastRate>0) {
+            if (Remaining>0 && EstimateRate>0) {
                 string time=Estimate();
                 g.DrawString("可用",body,dark,P(25),P(49));
                 g.DrawString(time,durationFont,dark,P(58),P(49));
@@ -1138,7 +1157,8 @@ class FloatingWindow : Form
             if (IsDisposed) return;
             if (switching || dragging!=0) { timer.Start(); return; }
             var next=meter.Reset==0 ? "等待 Codex 更新周额度" : data.Count==0 ? "本周暂无对话" : "";
-            bool changed=note!=next || used!=meter.Used || reset!=meter.Reset || forecastRate!=meter.ForecastRate || data.Count!=rows.Count;
+            bool changed=note!=next || used!=meter.Used || reset!=meter.Reset || data.Count!=rows.Count
+                || forecastRate!=meter.ForecastRate || singleRate!=meter.SingleRate;
             if (!changed) {
                 for (int i=0;i<data.Count;i++) {
                     var a=data[i]; var b=previous[i];
@@ -1148,7 +1168,8 @@ class FloatingWindow : Form
                 }
             }
             if (changed) {
-                note=next; used=meter.Used; reset=meter.Reset; forecastRate=meter.ForecastRate;
+                note=next; used=meter.Used; reset=meter.Reset;
+                forecastRate=meter.ForecastRate; singleRate=meter.SingleRate;
                 previous=rows=data; SortRows();
             }
         } catch (Exception) {
