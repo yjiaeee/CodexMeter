@@ -2,7 +2,7 @@
 
 在 Windows 桌面查看 Codex 周额度、各对话的本周和累计占比，以及剩余额度还能用多久。
 
-**[下载 Windows 版 ZIP](https://github.com/yjiaeee/CodexMeter/releases/latest/download/CodexMeter.zip)**　·　[1.1.0 正式版](https://github.com/yjiaeee/CodexMeter/releases/tag/1.1.0)　·　[统计口径](#统计口径)　·　[GPL-3.0](LICENSE)
+**[下载 Windows 版 ZIP](https://github.com/yjiaeee/CodexMeter/releases/latest/download/CodexMeter.zip)**　·　[1.1.1 正式版](https://github.com/yjiaeee/CodexMeter/releases/tag/1.1.1)　·　[统计口径](#统计口径)　·　[GPL-3.0](LICENSE)
 
 <p align="center">
   <img src="docs/images/panel.png" width="62%" alt="主面板展示八条模拟对话、本周用量条和两种可用时长">
@@ -111,17 +111,13 @@
 
 若始终没有读数，请检查数据目录及本机日志是否包含周额度快照。Codex 更改本地数据格式后，解析代码可能需要更新。
 
-## 从源码编译
+## 修改文字和一键打包
 
-退出正在运行的程序，在包含 `CodexMeter.cs` 和 `CodexMeter.ico` 的目录中打开 PowerShell，运行以下命令生成 `CodexMeter.exe`。
+1. 解压整个下载包，用 UTF-8 打开并修改 `CodexMeter.cs` 里的界面文字，保存。
+2. 双击同目录的 `一键打包.cmd`。成功后，`dist` 文件夹中会生成 `CodexMeter.exe` 和包含源码的 `CodexMeter.zip`。
+3. 从托盘菜单退出旧版，再运行新程序。要保留开机自启路径，可用新 EXE 替换原文件。
 
-```powershell
-$csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $csc /nologo /target:winexe /optimize+ /codepage:65001 `
-    /r:System.Web.Extensions.dll /win32icon:CodexMeter.ico CodexMeter.cs
-```
-
-直接运行 `CodexMeter.exe` 打开面板，运行 `.\CodexMeter.exe --ball` 以悬浮球模式启动。
+脚本使用 Windows PowerShell 和 .NET Framework 自带的编译器。若编译失败，窗口会显示源码行号。
 
 ## 许可证
 

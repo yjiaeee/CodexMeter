@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1.1")]
 
 static class IndexDb
 {
@@ -756,8 +756,8 @@ sealed class UsageBall : LayerWindow
             string primary=showPercent ? (remaining<0 ? "—" : QuotaLabel.Text(remaining,estimated)) : RateText(rate);
             string secondary=showPercent ? RateText(rate)+"%/h" : "%/h";
             g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            using(var digits=new Font("Segoe UI Semibold",primary.Length<=3?16:primary.Length<=5?14:12.5f,GraphicsUnit.Pixel))
-            using(var unit=new Font("Segoe UI Semibold",secondary.Length<=6?10:9.5f,GraphicsUnit.Pixel))
+            using(var digits=new Font("Segoe UI Semibold",primary.Length<=3?15:primary.Length<=5?13:11.5f,GraphicsUnit.Pixel))
+            using(var unit=new Font("Segoe UI Semibold",secondary.Length<=6?9:8.5f,GraphicsUnit.Pixel))
             using(var fmt=new StringFormat { Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center })
             using(var shadow=new SolidBrush(Color.FromArgb(155,0,10,25))) {
                 float y=rate<0?26:21;
