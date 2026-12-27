@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.2")]
+[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.3")]
 
 static class IndexDb
 {
@@ -2026,8 +2026,15 @@ class FloatingWindow : Form
     }
     static string ShortName(string name)
     {
-        int p=name.IndexOf(" | ",StringComparison.Ordinal);
-        return (p==4 && name.Take(4).All(Char.IsDigit) ? name.Substring(7) : name).Replace(" | "," · ");
+        if (name.Length<12 || name.IndexOf(" | ",StringComparison.Ordinal)!=4) return name;
+        var parts=name.Split('|');
+        if (parts.Length!=3) return name;
+        string project=parts[1].Trim(),topic=parts[2].Trim();
+        if (project.Length==0 || topic.Length==0 || parts[1]!=" "+project+" " || parts[2]!=" "+topic) return name;
+        // 用闰年校验 MMDD，保留 0229。
+        DateTime date;
+        if (!DateTime.TryParseExact("2000"+name.Substring(0,4),"yyyyMMdd",CultureInfo.InvariantCulture,DateTimeStyles.None,out date)) return name;
+        return project+" · "+topic;
     }
     string Share(Row r,bool thisWeek=false,string unit="%")
     {
