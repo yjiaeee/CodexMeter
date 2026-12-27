@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.4")]
+[assembly: System.Reflection.AssemblyVersion("1.2.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.5")]
 
 static class IndexDb
 {
@@ -857,10 +857,11 @@ sealed class UsageBall : LayerWindow
         if (speed<=0 || rate<=0) lastFrame=0;
         if (speed<=0) return;
         double t=Math.Min(1,speed/NominalRate);
-        // 20%/h 以内线性映射，超出后水位和波速分别渐近于 96% 和 2.35 倍。
+        // 15%/h 至 20%/h 水位从 90% 升至 95%，主要通过波速区分。
+        double high=Math.Max(0,(t-.75)*4);
         double extra=speed>NominalRate?1-Math.Exp(-(speed-NominalRate)/6):0;
-        waveLevel=46-40*(.9*t+.06*extra);
-        waveSpeed=.4+1.6*t+.35*extra;
+        waveLevel=46-40*(.90*Math.Min(1,speed/15)+.05*high+.01*extra);
+        waveSpeed=.4+1.6*t+.4*high+.2*extra;
         Color baseColor=BarColor(speed,darkMode);
         water[1].Color=baseColor;
         water[2].Color=Mix(baseColor,water[0].Color,.23);
@@ -1032,7 +1033,9 @@ class FloatingWindow : Form
     Rectangle startBounds, workArea;
     Point dragOrigin;
     float scale;
-    int sizeMode;
+    int sizeMode,ballSize;
+    static readonly float[] ballZoom={2f,1.5f,1f,.75f};
+    float BallScale { get { return scale*ballZoom[ballSize]; } }
     bool scaling;
     Font body, small, number, compactNumber, title, value, durationFont, shortDuration;
     enum Theme { SystemDefault, Light, Dark }
@@ -1275,7 +1278,7 @@ class FloatingWindow : Form
         var displayRate=Option("显示"+LiveRate,"ShowBallRate");
         displayRate.ToolTipText="在悬浮球中显示运行中对话的"+RateTotal+"。关闭后，波浪水位仍随消耗速度变化。";
         var waves=Option("悬浮球波浪动画","AnimateWaves");
-        waves.ToolTipText=RateTotal+"越高，水位越高、波浪越快、颜色越红。20%/h 对应 90% 水位。关闭动画后水位和颜色仍会更新。";
+        waves.ToolTipText=RateTotal+"越高，水位越高、波浪越快、颜色越红。15%/h 对应 90% 水位，20%/h 对应 95%。关闭动画后水位和颜色仍会更新。";
         var keep=Option("收进托盘","KeepInTray");
         keep.ToolTipText="勾选后，开机自启、最小化或点 × 时收起主面板。\n取消勾选后，开机自启显示主面板，点 × 退出程序。";
         ballWhenHidden=Option("收起时显示悬浮球","BallOnMinimize");
@@ -1290,24 +1293,20 @@ class FloatingWindow : Form
             if (tray.Visible) UpdateTray();
         };
         sizeMode=Math.Max(0,Math.Min(2,Registry.GetValue(Preferences,"InterfaceSize",null) as int? ?? 1));
-        var sizes=new ToolStripMenuItem("界面大小");
-        foreach (string label in new[]{"紧凑","标准","舒适"}) {
-            int index=sizes.DropDownItems.Count;
-            var choice=new ToolStripMenuItem(label) { Checked=sizeMode==index };
-            choice.Click+=delegate {
-                if (sizeMode==index) return;
-                sizeMode=index;
-                foreach (ToolStripMenuItem item in sizes.DropDownItems) item.Checked=item==choice;
-                SaveSetting("InterfaceSize",sizeMode);
-                Form source=ball.Visible?(Form)ball:this;
-                ApplyScale(WindowDpi(source),source.Bounds,ball.Visible);
-            };
-            sizes.DropDownItems.Add(choice);
-        }
+        var sizes=SizeMenu("界面大小","InterfaceSize",sizeMode,new[]{"紧凑","标准","舒适"},index=>{
+            sizeMode=index;
+            Form source=ball.Visible?(Form)ball:this;
+            ApplyScale(WindowDpi(source),source.Bounds,ball.Visible);
+        });
+        ballSize=Math.Max(0,Math.Min(3,Registry.GetValue(Preferences,"BallSize",null) as int? ?? 2));
+        var ballSizes=SizeMenu("悬浮球大小","BallSize",ballSize,new[]{"大","中","小","极小"},index=>{
+            ballSize=index;
+            ball.ResizeBall(BallScale,ball.Bounds);
+        });
         var autostart=new ToolStripMenuItem("开机自启");
         autostart.Click+=delegate { SetStartup(!autostart.Checked); };
         settings.DropDownItems.AddRange(new ToolStripItem[] {
-            realtime,fiveDay,new ToolStripSeparator(),sizes,ThemeMenu(),percent,displayRate,waves,new ToolStripSeparator(),
+            realtime,fiveDay,new ToolStripSeparator(),sizes,ballSizes,ThemeMenu(),percent,displayRate,waves,new ToolStripSeparator(),
             keep,ballWhenHidden,autostart
         });
         settings.DropDownOpening+=delegate { autostart.Checked=StartupArguments()!=null; };
@@ -1326,7 +1325,7 @@ class FloatingWindow : Form
         AutoScaleMode=AutoScaleMode.None;
         var area=Screen.PrimaryScreen.WorkingArea;
         LoadScale(ScaleFor(WindowDpi(this),area));
-        ball=new UsageBall(scale,RestorePanel) { ContextMenuStrip=menu };
+        ball=new UsageBall(BallScale,RestorePanel) { ContextMenuStrip=menu };
         ball.SetColors(darkMode);
         ball.ScaleChanged=(dpi,bounds)=>ApplyScale(dpi,bounds,true);
         EventHandler displayChanged=delegate { ball.SetDisplay(percent.Checked,displayRate.Checked,waves.Checked); };
@@ -1438,7 +1437,7 @@ class FloatingWindow : Form
             HideDetails();
             ClearFeedback();
             if (factor!=scale) LoadScale(factor);
-            ball.ResizeBall(scale,fromBall?target:ball.Bounds);
+            ball.ResizeBall(BallScale,fromBall?target:ball.Bounds);
             FitPanel(area,true);
             int right=fromBall?ball.Right:target.Right,top=fromBall?ball.Top:target.Top;
             Location=new Point(Math.Max(area.Left,Math.Min(area.Right,right)-Width),
@@ -1448,6 +1447,22 @@ class FloatingWindow : Form
         } finally { scaling=false; }
     }
 
+    static ToolStripMenuItem SizeMenu(string title,string key,int selected,string[] labels,Action<int> apply)
+    {
+        var sizes=new ToolStripMenuItem(title);
+        foreach (string label in labels) {
+            int index=sizes.DropDownItems.Count;
+            var choice=new ToolStripMenuItem(label) { Checked=selected==index };
+            choice.Click+=delegate {
+                if (choice.Checked) return;
+                foreach (ToolStripMenuItem item in sizes.DropDownItems) item.Checked=item==choice;
+                SaveSetting(key,index);
+                apply(index);
+            };
+            sizes.DropDownItems.Add(choice);
+        }
+        return sizes;
+    }
     static void SaveSetting(string key,int value)
     {
         try { Registry.SetValue(Preferences,key,value); }
