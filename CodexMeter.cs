@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.3")]
+[assembly: System.Reflection.AssemblyVersion("1.2.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.4")]
 
 static class IndexDb
 {
@@ -698,11 +698,11 @@ sealed class UsageBall : LayerWindow
         Color.FromArgb(208,103,53),Color.FromArgb(201,62,70)
     };
     static readonly Color[] darkRates={
-        rateStart,Color.FromArgb(55,194,152),Color.FromArgb(250,150,70),
-        Color.FromArgb(243,141,83),Color.FromArgb(244,106,111)
+        Color.FromArgb(0,153,153),Color.FromArgb(32,168,133),lightRates[2],
+        lightRates[3],Color.FromArgb(230,93,101)
     };
     bool darkMode;
-    Color quotaRing;
+    static readonly Color quotaRing=Color.FromArgb(87,182,179);
     readonly PointF[] wave=new PointF[Samples+2];
     readonly PointF[] basis=new PointF[3*Samples];
     double waveLevel,waveSpeed,phase;
@@ -843,12 +843,11 @@ sealed class UsageBall : LayerWindow
     }
     public static Color RateInk(Color bar,bool dark)
     {
-        return dark?Mix(bar,Color.White,.20):Mix(bar,Color.Black,.27);
+        return dark?Mix(bar,Color.White,.30):Mix(bar,Color.Black,.27);
     }
-    public void SetColors(bool dark,Color weekBar)
+    public void SetColors(bool dark)
     {
         darkMode=dark;
-        quotaRing=dark?weekBar:Mix(weekBar,Color.White,.22);
         SetWaveRate(rate);
         overlayFocus=float.NaN;
         if (Visible) Render();
@@ -1039,7 +1038,7 @@ class FloatingWindow : Form
     enum Theme { SystemDefault, Light, Dark }
     Theme theme;
     bool darkMode,forecastTip;
-    Color ink,muted,accent,green,faint,edge,track,rule,shareBar,weekBar,lifetimeBar,totalInk;
+    Color ink,muted,accent,durationInk,green,faint,edge,track,barTrack,rule,shareBar,weekBar,lifetimeBar,totalInk;
     readonly ToolStripLabel credit=new ToolStripLabel("By Yjiae") { Padding=new Padding(0,3,0,3) };
 
     sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
@@ -1118,18 +1117,20 @@ class FloatingWindow : Form
         BackColor=useDark?Color.FromArgb(21,29,32):Color.White;
         ink=useDark?Color.FromArgb(232,241,241):Color.FromArgb(27,39,41);
         muted=useDark?Color.FromArgb(163,184,186):Color.FromArgb(89,108,110);
-        accent=useDark?Color.FromArgb(88,211,207):Color.FromArgb(0,126,126);
-        green=useDark?accent:UsageBall.BarColor(0,false);
+        accent=useDark?Color.FromArgb(74,189,189):Color.FromArgb(0,126,126);
+        green=UsageBall.BarColor(0,useDark);
         faint=useDark?Color.FromArgb(32,48,51):Color.FromArgb(239,247,247);
         edge=useDark?Color.FromArgb(56,79,82):Color.FromArgb(211,225,225);
         track=useDark?Color.FromArgb(44,62,64):Color.FromArgb(227,238,238);
         rule=useDark?Color.FromArgb(43,62,65):Color.FromArgb(225,235,235);
-        weekBar=useDark?Color.FromArgb(76,199,196):Color.FromArgb(40,161,158);
-        shareBar=useDark?Color.FromArgb(104,178,199):Color.FromArgb(47,128,152);
+        durationInk=useDark?Color.FromArgb(123,182,255):Color.FromArgb(42,104,209);
+        barTrack=useDark?track:Color.FromArgb(233,239,245);
+        weekBar=useDark?Color.FromArgb(171,153,232):Color.FromArgb(137,120,204);
+        shareBar=useDark?Color.FromArgb(117,165,232):Color.FromArgb(80,137,223);
         foreach (var r in rows) if (r.PerHour>0) r.RateBar=UsageBall.BarColor(r.PerHour,useDark);
-        lifetimeBar=useDark?Color.FromArgb(139,172,176):Color.FromArgb(107,146,150);
+        lifetimeBar=useDark?Color.FromArgb(148,163,188):Color.FromArgb(115,130,156);
         UpdateRateInk();
-        if (ball!=null) ball.SetColors(useDark,weekBar);
+        if (ball!=null) ball.SetColors(useDark);
         ForeColor=ink;
         credit.ForeColor=muted;
         menu.BackColor=BackColor;
@@ -1326,7 +1327,7 @@ class FloatingWindow : Form
         var area=Screen.PrimaryScreen.WorkingArea;
         LoadScale(ScaleFor(WindowDpi(this),area));
         ball=new UsageBall(scale,RestorePanel) { ContextMenuStrip=menu };
-        ball.SetColors(darkMode,weekBar);
+        ball.SetColors(darkMode);
         ball.ScaleChanged=(dpi,bounds)=>ApplyScale(dpi,bounds,true);
         EventHandler displayChanged=delegate { ball.SetDisplay(percent.Checked,displayRate.Checked,waves.Checked); };
         percent.Click+=displayChanged;
@@ -1614,7 +1615,7 @@ class FloatingWindow : Form
         if (live==null && daily==null) return;
         int valueX=P(x+59);
         float noteX=valueX+g.MeasureString("00h 00m",durationFont).Width;
-        using(var timeInk=new SolidBrush(accent))
+        using(var timeInk=new SolidBrush(durationInk))
         using(var hint=new SolidBrush(muted)) {
             for (int i=0;i<2;i++) {
                 string time=i==0?live:daily;
@@ -1641,7 +1642,7 @@ class FloatingWindow : Form
         g.DrawString(Forecast,body,grey,P(25),P(49+extra/2));
         Fill(g,edge,95,54,1,10+extra,.5f);
         int y=49;
-        using(var timeInk=new SolidBrush(accent)) {
+        using(var timeInk=new SolidBrush(durationInk)) {
             foreach(bool live in new[]{true,false}) {
                 string time=Estimate(live);
                 if (time==null) continue;
@@ -1674,10 +1675,11 @@ class FloatingWindow : Form
             }
             int shift=EstimateOffset;
             DrawBallEstimates(g,dark,grey,right);
-            if (running.Count>0) Fill(g,green,26,81+shift,6,6,3);
-            g.DrawString(running.Count+" 个运行中",body,dark,P(running.Count>0?36:25),P(73+shift));
+            int statusY=P(73+shift);
+            if (running.Count>0) RunningDot(g,26,statusY+body.GetHeight(g)/2);
+            g.DrawString(running.Count+" 个运行中",body,dark,P(running.Count>0?36:25),statusY);
             using(var total=new SolidBrush(totalInk))
-                g.DrawString(RateTotal+" "+activeRateText+"%/h",body,total,new PointF(P(287),P(73+shift)),right);
+                g.DrawString(RateTotal+" "+activeRateText+"%/h",body,total,new PointF(P(287),statusY),right);
             g.DrawString(Local(reset).ToString("MM/dd HH:mm")+" 重置",body,grey,P(25),P(97+shift));
             if (running.Count==0) return;
             using(var border=new Pen(edge,scale)) g.DrawLine(border,P(28),P(126+shift),P(284),P(126+shift));
@@ -1993,6 +1995,12 @@ class FloatingWindow : Form
         using (var path=Round(x,y,w,h,r))
         using (var brush=new SolidBrush(color)) g.FillPath(brush,path);
     }
+    void RunningDot(Graphics g,int left,float centerY)
+    {
+        float radius=3*scale;
+        using (var brush=new SolidBrush(green))
+            g.FillEllipse(brush,left*scale,centerY-radius,2*radius,2*radius);
+    }
     void Label(Graphics g,string text,Font font,Color color,int x,int y,int w,int h,TextFormatFlags align=TextFormatFlags.Left)
     {
         TextRenderer.DrawText(g,text,font,new Rectangle(P(x),P(y),P(w),P(h)),color,
@@ -2001,7 +2009,7 @@ class FloatingWindow : Form
     }
     void MetricBar(Graphics g,int x,int y,int width,double fraction,Color color)
     {
-        Fill(g,track,x,y+Step/2+10,width,3,1.5f);
+        Fill(g,barTrack,x,y+Step/2+10,width,3,1.5f);
         if (fraction<=0) return;
         float length=Math.Max(1f/scale,(float)(width*fraction));
         Fill(g,color,x,y+Step/2+10,length,3,Math.Min(1.5f,length/2));
@@ -2097,13 +2105,13 @@ class FloatingWindow : Form
             Fill(g,edge,(forecastX+48+labelX)/2,HeaderCenter-16,1,32,.5f);
             Label(g,CurrentEstimate,small,muted,labelX,HeaderCenter-20,timeX-labelX,19);
             Label(g,SingleEstimate,small,muted,labelX,HeaderCenter+1,timeX-labelX,19);
-            Label(g,first,digits,first=="—"?muted:accent,timeX,HeaderCenter-20,space,19);
-            Label(g,second,digits,second=="—"?muted:accent,timeX,HeaderCenter+1,space,19);
+            Label(g,first,digits,first=="—"?muted:durationInk,timeX,HeaderCenter-20,space,19);
+            Label(g,second,digits,second=="—"?muted:durationInk,timeX,HeaderCenter+1,space,19);
         } else if (realtime.Checked || fiveDay.Checked) {
             int forecastX=Math.Min((x+barLeft-114)/2+11,barLeft-112);
             string time=paintedLive??paintedFiveDay;
             Label(g,Forecast,small,muted,forecastX,HeaderCenter-9,52,18);
-            Label(g,time,durationFont,time=="—"?muted:accent,forecastX+52,HeaderCenter-9,58,18);
+            Label(g,time,durationFont,time=="—"?muted:durationInk,forecastX+52,HeaderCenter-9,58,18);
         }
     }
     void DrawNameHeader(Graphics g)
@@ -2115,7 +2123,7 @@ class FloatingWindow : Form
         Label(g,heading,font,ink,left,ColumnCenter-15,dot-left,30);
         int live=rows.Count(r=>r.Active);
         if (live==0) return;
-        Fill(g,green,dot,ColumnCenter-3,6,6,3);
+        RunningDot(g,dot,P(ColumnCenter-15)+P(30)/2f);
         Label(g,live.ToString(),small,muted,dot+10,ColumnCenter-15,sortLeft-dot-10,30);
     }
     void InvalidateSort()
@@ -2170,7 +2178,7 @@ class FloatingWindow : Form
             g.DrawLine(pen,P(barLeft+107),P(HeaderCenter-5),P(barLeft+117),P(HeaderCenter+5));
             g.DrawLine(pen,P(barLeft+117),P(HeaderCenter-5),P(barLeft+107),P(HeaderCenter+5));
         }
-        Fill(g,edge,16,UsageBar,widthDip-32,2,1);
+        Fill(g,barTrack,16,UsageBar,widthDip-32,2,1);
         if (used>0) Fill(g,weekBar,16,UsageBar,Math.Max(2,(float)used*(widthDip-32)/100),2,1);
         if (e.ClipRectangle.Bottom<=P(ColumnTop)) return;
         using (var p=new Pen(edge,scale)) {
@@ -2198,7 +2206,7 @@ class FloatingWindow : Form
             9,Start+Step*rowTop.Value+1,widthDip-18,Step-2,6);
         for (int i=(int)scroll.Value;i<visible+scroll.Value && i<rows.Count;i++) {
             var r=rows[i]; int y=Start+(int)Math.Round(Step*(i-scroll.Value));
-            if (r.Active) Fill(g,green,16,y+Step/2-3,6,6,3);
+            if (r.Active) RunningDot(g,16,P(y)+P(Step)/2f);
             int x=29;
             if (slide>.83f) {
                 DateTime local=Local(r.Time);
