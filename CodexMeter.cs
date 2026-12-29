@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.5.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.5")]
+[assembly: System.Reflection.AssemblyVersion("1.2.6.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.6")]
 
 static class IndexDb
 {
@@ -179,6 +179,19 @@ struct Period
 {
     public readonly double Start, End;
     public Period(double start,double end) { Start=start; End=end; }
+
+    // 按起点排序，只计尚未覆盖的运行时段。
+    public static IEnumerable<Period> DistinctRuns(List<Period> runs,double now)
+    {
+        runs.Sort((a,b)=>a.Start.CompareTo(b.Start));
+        double through=0;
+        foreach (var run in runs) {
+            double start=Math.Max(through,run.Start),end=Math.Min(run.End,now);
+            if (end<=start) continue;
+            yield return new Period(start,end);
+            through=end;
+        }
+    }
 }
 
 class Row
@@ -207,13 +220,11 @@ class Row
     {
         history.Sort((a,b)=>a.At.CompareTo(b.At));
         int i=0;
-        double through=0,block=0,next=BlockSeconds;
-        foreach (var run in Runs.OrderBy(r=>r.Start)) {
-            double start=Math.Max(through,run.Start), end=Math.Min(run.End,now);
-            if (end<=start) continue;
+        double block=0,next=BlockSeconds;
+        foreach (var run in Period.DistinctRuns(Runs,now)) {
+            double start=run.Start,end=run.End;
             TotalSeconds+=end-start;
             Seconds+=Math.Max(0,end-Math.Max(weekStart,start));
-            through=end;
             start=Math.Max(historyStart,start);
             if (start>=end) continue;
             // 按实际运行时间分段。空闲间隔不推进时钟，尾段和未匹配的消耗保留原值。
@@ -240,6 +251,7 @@ class Meter
     public static readonly DateTime Epoch = new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc);
     readonly string home;
     readonly Dictionary<string,Chat> chats = new Dictionary<string,Chat>();
+    readonly List<Period> weekRuns=new List<Period>();
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
     readonly byte[] buffer = new byte[131072];
     const int ActiveLimit=1800; // 长时间无更新的异常退出会话不再显示为运行中。
@@ -251,6 +263,7 @@ class Meter
     long forecastMinute=-1;
     public double ForecastRate { get; private set; }
     public double SingleRate { get; private set; }
+    public double WeekSeconds { get; private set; }
     const int ResetTolerance=120; // 同一额度周期的重置时间可能相差数秒。
     readonly List<QuotaCycle> cycles=new List<QuotaCycle>();
     long checkedAt;
@@ -451,6 +464,7 @@ class Meter
             forecastMinute=-1;
             ForecastRate=SingleRate=0;
         }
+        WeekSeconds=0;
         if (current==null) return new List<Row>();
 
         // 个别用量事件没有额度快照，按发生时间匹配已知周期。
@@ -508,16 +522,23 @@ class Meter
         var result=new List<Row>();
         double percent=0,seconds=0;
         var blocks=new List<double>();
+        long weekStart=Reset-Week;
+        weekRuns.Clear();
         foreach (var r in grouped.Values) {
-            r.Measure(Reset-Week,historyStart,now,blocks);
+            bool listed=r.Tokens!=0 || r.Active;
+            if (listed) foreach (var run in r.Runs)
+                if (run.End>weekStart) weekRuns.Add(run);
+            r.Measure(weekStart,historyStart,now,blocks);
             if (r.HistoryPercent>0 && r.HistorySeconds>0) {
                 percent+=r.HistoryPercent;
                 seconds+=r.HistorySeconds;
             }
-            if (r.Tokens==0 && !r.Active) continue;
+            if (!listed) continue;
             r.ThisWeek=current.Share(r.Cost);
             result.Add(r);
         }
+        foreach (var run in Period.DistinctRuns(weekRuns,now))
+            WeekSeconds+=Math.Max(0,run.End-Math.Max(weekStart,run.Start));
         SingleRate=seconds>0 ? AdjustedUsage(percent,blocks)*3600/seconds : 0;
         UpdateForecast(result,trend,now/60);
         return result;
@@ -1165,7 +1186,7 @@ class FloatingWindow : Form
     Glide glow, rowTop, rowLight, tab, sortHover, scroll;
     bool byTime,switching,capturing,restoring,exiting;
     bool estimated;
-    double used,peakRate,peakLifetime,activeRate,forecastRate,singleRate;
+    double used,weekSeconds,peakRate,peakLifetime,activeRate,forecastRate,singleRate;
     string activeRateText="—",paintedLive,paintedFiveDay;
     long reset;
     string note="正在读取本周用量…";
@@ -1887,7 +1908,7 @@ class FloatingWindow : Form
             if (switching || dragging!=0) { timer.Start(); return; }
             var next=meter.Reset==0 ? "等待 Codex 更新周额度" : data.Count==0 ? "本周暂无对话" : "";
             bool changed=note!=next || estimated!=meter.EstimatedUsed.HasValue || used!=meter.Used || reset!=meter.Reset || data.Count!=rows.Count
-                || forecastRate!=meter.ForecastRate || singleRate!=meter.SingleRate;
+                || weekSeconds!=meter.WeekSeconds || forecastRate!=meter.ForecastRate || singleRate!=meter.SingleRate;
             if (!changed) {
                 for (int i=0;i<data.Count;i++) {
                     var a=data[i]; var b=previous[i];
@@ -1898,6 +1919,7 @@ class FloatingWindow : Form
             }
             if (changed) {
                 note=next; used=meter.Used; reset=meter.Reset; estimated=meter.EstimatedUsed.HasValue;
+                weekSeconds=meter.WeekSeconds;
                 forecastRate=meter.ForecastRate; singleRate=meter.SingleRate;
                 previous=rows=data; SortRows();
             } else if (Visible && (paintedLive!=Estimate(true) || paintedFiveDay!=Estimate(false))) {
@@ -2085,7 +2107,7 @@ class FloatingWindow : Form
         using (var dark=new SolidBrush(ink))
         using (var grey=new SolidBrush(muted))
             QuotaLabel.Draw(g,QuotaLabel.Text(used,estimated),tight?durationFont:value,tight?shortDuration:number,
-                dark,grey,P(x),P(HeaderCenter+(tight?5:7)));
+                dark,grey,P(x),P(HeaderCenter-11+(tight?5:7)));
         g.Restore(state);
     }
     void DrawHeader(Graphics g)
@@ -2095,24 +2117,27 @@ class FloatingWindow : Form
         bool narrow=BothEstimates && widthDip<492;
         bool tight=BothEstimates && widthDip<471;
         int left=BothEstimates && widthDip<463?16:45;
-        int percentX=left+(narrow?32:61);
-        int x=percentX+(tight?42:59);
+        int percentX=left+(tight?30:narrow?32:61);
+        int x=percentX+(tight?45:59);
         if (left==45) g.DrawImage(mark,new Rectangle(P(15),P(HeaderCenter-11),P(22),P(22)));
-        Label(g,narrow?"已用":"本周已用",title,ink,left,HeaderCenter-15,percentX-left,30);
+        Label(g,narrow?"已用":"本周已用",title,ink,left,HeaderCenter-21,percentX-left,21);
         if (HasQuota) DrawUsedQuota(g,percentX,tight);
-        else Label(g,"—",tight?durationFont:value,ink,percentX,HeaderCenter-15,x-percentX,30);
+        else Label(g,"—",tight?durationFont:value,ink,percentX,HeaderCenter-21,x-percentX,21);
+        Label(g,narrow?"运行":"实际运行",title,muted,left,HeaderCenter+1,percentX-left,19);
+        int minutes=(int)(weekSeconds/60);
+        string elapsed=!HasQuota?"—":weekSeconds>0 && minutes==0?"<1m":
+            String.Format(tight?"{0}h{1}m":"{0}h {1}m",minutes/60,minutes%60);
+        Label(g,elapsed,tight || minutes>=6000?compactNumber:number,ink,percentX,HeaderCenter+1,x-percentX+5,19);
 
+        int end=barLeft-4;
         if (BothEstimates) {
             string first=paintedLive,second=paintedFiveDay;
-            int padding=Math.Min(12,Math.Max(0,(barLeft-x-190)/4));
-            int end=Math.Min(barLeft-3-padding,x+202+padding*3);
-            int gap=Math.Max(3,TextWidth(g," ",small));
+            bool compact=widthDip<506;
+            Font digits=compact?shortDuration:durationFont;
+            int gap=compact?3:4;
+            int headingWidth=compact?57:61;
             int labelWidth=TextWidth(g,CurrentEstimate,small);
-            int headingWidth=61+padding/3;
-            int available=end-x-5-headingWidth-labelWidth-gap;
-            int durationWidth=TextWidth(g,"71h59m",durationFont)+2;
-            Font digits=available<durationWidth?shortDuration:durationFont;
-            int space=Math.Min(available,durationWidth);
+            int space=compact?46:54;
             int timeX=end-space;
             int labelX=timeX-labelWidth-gap;
             int forecastX=labelX-headingWidth;
@@ -2120,13 +2145,13 @@ class FloatingWindow : Form
             Fill(g,edge,(forecastX+48+labelX)/2,HeaderCenter-16,1,32,.5f);
             Label(g,CurrentEstimate,small,muted,labelX,HeaderCenter-20,timeX-labelX,19);
             Label(g,SingleEstimate,small,muted,labelX,HeaderCenter+1,timeX-labelX,19);
-            Label(g,first,digits,first=="—"?muted:durationInk,timeX,HeaderCenter-20,space,19);
-            Label(g,second,digits,second=="—"?muted:durationInk,timeX,HeaderCenter+1,space,19);
+            Label(g,first,digits,first=="—"?muted:durationInk,timeX,HeaderCenter-20,space,19,TextFormatFlags.Right);
+            Label(g,second,digits,second=="—"?muted:durationInk,timeX,HeaderCenter+1,space,19,TextFormatFlags.Right);
         } else if (realtime.Checked || fiveDay.Checked) {
-            int forecastX=Math.Min((x+barLeft-114)/2+11,barLeft-112);
+            int forecastX=end-110;
             string time=paintedLive??paintedFiveDay;
             Label(g,Forecast,small,muted,forecastX,HeaderCenter-9,52,18);
-            Label(g,time,durationFont,time=="—"?muted:durationInk,forecastX+52,HeaderCenter-9,58,18);
+            Label(g,time,durationFont,time=="—"?muted:durationInk,forecastX+52,HeaderCenter-9,58,18,TextFormatFlags.Right);
         }
     }
     void DrawNameHeader(Graphics g)

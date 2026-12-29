@@ -2,14 +2,14 @@
 
 在 Windows 桌面查看 Codex 本周还剩多少额度、哪些对话正在消耗额度，以及按当前速度还能用多久。
 
-**[下载 Windows 版 ZIP](https://github.com/yjiaeee/CodexMeter/releases/download/1.2.5/CodexMeter.zip)**　·　[仅下载 EXE](https://github.com/yjiaeee/CodexMeter/releases/download/1.2.5/CodexMeter.exe)　·　[1.2.5 发布说明](https://github.com/yjiaeee/CodexMeter/releases/tag/1.2.5)　·　[统计口径](#统计口径)
+**[下载 Windows 版 ZIP](https://github.com/yjiaeee/CodexMeter/releases/download/1.2.6/CodexMeter.zip)**　·　[仅下载 EXE](https://github.com/yjiaeee/CodexMeter/releases/download/1.2.6/CodexMeter.exe)　·　[1.2.6 发布说明](https://github.com/yjiaeee/CodexMeter/releases/tag/1.2.6)　·　[统计口径](#统计口径)
 
 **首次使用**　请先将 EXE 放到固定目录。首次手动运行且没有已保存的设置时，程序默认开启「开机自启」，在当前用户的 Windows 启动文件夹中创建快捷方式。可在「设置」中随时关闭。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.png">
-    <img src="docs/images/panel.png" width="62%" alt="主面板中有三个对话正在运行，本周已用 42.36%，预计可用时长分别为 5 小时 46 分钟和 14 小时 25 分钟">
+    <img src="docs/images/panel.png" width="62%" alt="主面板中有三个对话正在运行，本周已用 42.36%，实际运行 12 小时 36 分钟，预计可用时长分别为 5 小时 46 分钟和 14 小时 25 分钟">
   </picture>
   <img src="docs/images/ball.gif" width="35%" alt="浅色和深色悬停卡片，下方对比每小时消耗 5%、10% 和 20% 时的波浪">
 </p>
@@ -69,6 +69,7 @@
 ## 查看对话
 
 - **对话名称**　仅将「月日 | 项目 | 主题」格式的标题简写为「项目 · 主题」，月日须为有效的四位日期，如 1226。其他标题按原名显示。悬停在对话行上可查看原名。
+- **实际运行**　「本周已用」下方显示本次周额度周期内的运行时长。列表内所有对话及其子代理同时运行的时段只算一次，空闲间隔不计入。
 - **运行状态**　「对话名称」旁的青绿色圆点和数字表示运行中的对话数量。列表中每个运行中的对话左侧也有青绿色圆点。
 - **排序**　点击「按用量」或「按时间」切换。按用量时，累计周占比高的排在前面。按时间时，最近活跃的排在前面。
 - **明细**　悬停在对话上可查看累计 Token、本周占比、累计周占比、运行时长和均速。
